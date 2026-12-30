@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+# zz-send —— 管家给别的项目会话（cmux 里的 Claude Code 窗口）发消息。
+# 发之前先看那个窗口的输入框：用户可能正在那里打字，直接发会把他的半截话和我的消息一起发出去。
+# 所以只有输入框是空的才发；不空就等，等到空了再发，等不到就放弃并说明原因。
+#
+# 用法: zz-send <工作区> <消息> [--wait 秒数] [--check]
+#   工作区: workspace:NN，或者名字的一部分（如 my-app、docs）
+#   --wait  最多等多少秒，默认 300
+#   --check 只看一眼、报告那个窗口现在的状态，不发消息
+#
+# 状态有四种：
+#   ready    空闲，输入框是空的 → 发
+#   busy     正在干活，输入框是空的 → 发（Claude Code 会把它排进这一轮）
+#   typing   输入框里有字，多半是用户正在打 → 等
+#   noinput  屏幕上找不到输入框（比如在问用户问题、弹了确认框）→ 等
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CMUX = os.environ.get("ZZ_CMUX_BIN") or shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+
+
+def run(*args, timeout=20):
+    return subprocess.run([CMUX, *args], capture_output=True, text=True, timeout=timeout).stdout
+
+
+def resolve(name):
+    """把名字解析成 workspace:NN；解析不出或对上多个就报错"""
+    if re.fullmatch(r"workspace:\d+", name):
+        return name
+    rows = []
+    for line in run("list-workspaces").splitlines():
+        m = re.match(r"^\s*\*?\s*(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$", line)
+        if m and name in m.group(2):
+            rows.append((m.group(1), m.group(2).strip()))
+    if len(rows) == 1:
+        return rows[0][0]
+    if not rows:
+        sys.exit(f"zz-send: 没有名字里含“{name}”的工作区")
+    sys.exit("zz-send: “%s”对上了多个工作区：%s" % (name, "、".join(f"{r} {n}" for r, n in rows)))
+
+
+def look(ref):
+    """看一眼那个窗口：返回 (状态, 输入框里的字)"""
+    lines = run("read-screen", "--workspace", ref, "--lines", "14").splitlines()
+    idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip().startswith("❯")), None)
+    nonempty = [l for l in lines if l.strip()]
+    if idx is None or not nonempty:
+        return "noinput", ""
+    typed = lines[idx].strip()[1:].strip()
+    # 输入框可以有好几行：输入框那一行下面、分隔线上面的非空行也是已经打的字
+    for l in lines[idx + 1:]:
+        s = l.strip()
+        if s.startswith("─"):
+            break
+        if s:
+            typed = (typed + " " + s).strip()
+    # 刚打开的窗口，输入框里是灰色的建议文字，不是用户打的。
+    # cmux read-screen 只给纯文本，分不出灰色和正常亮度，所以只能把已知的几句固定提示列在这里。
+    # 最后一句是接口报错后留在输入框里的占位提示。Claude Code 自动生成的“建议你说的下一句”内容不固定，纯文本下无法识别。
+    if re.match(r'^(Try "|Use /|new task\?|Once fixed, resend your message$)', typed):
+        typed = ""
+    if typed:
+        return "typing", typed
+    last = nonempty[-1]
+    return ("busy" if "esc to interrupt" in last else "ready"), ""
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("target")
+    ap.add_argument("message", nargs="?")
+    ap.add_argument("--wait", type=int, default=300)
+    ap.add_argument("--check", action="store_true")
+    a = ap.parse_args()
+    ref = resolve(a.target)
+    if a.check:
+        state, typed = look(ref)
+        print(f"{ref} {state}" + (f" 输入框里：{typed[:60]}" if typed else ""))
+        return 0
+    if not a.message:
+        sys.exit("zz-send: 没给消息")
+    start, why = time.time(), None
+    while True:
+        state, typed = look(ref)
+        if state in ("ready", "busy"):
+            break
+        why = "输入框里有字，可能是用户正在打" if state == "typing" else "屏幕上找不到输入框"
+        if time.time() - start >= a.wait:
+            print(f"zz-send: 没发。等了 {a.wait} 秒，{ref} 一直{why}。")
+            return 1
+        time.sleep(5)
+    run("send", "--workspace", ref, a.message)
+    time.sleep(0.4)
+    run("send-key", "--workspace", ref, "enter")
+    time.sleep(1.5)
+    after, typed = look(ref)
+    note = "" if after in ("ready", "busy") or typed == "" else f"；注意：发出后输入框里还有字：{typed[:40]}"
+    print(f"zz-send: 已发给 {ref}（发之前是 {state} 状态）。{note}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

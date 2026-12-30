@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# zz-restore-workspaces —— 把最后一次记下的项目窗口重新打开（接回原来的会话）。
+# 快照由 zz-workspaces-snapshot 每 5 分钟记一次，存在 ~/.zz/workspaces.json。
+# 在 zz 命令里被叫起（后台跑，不挡 attach）；也可以手动跑。
+#   用法：zz-restore-workspaces [--dry]
+# 做法：和管家开项目一样，用 cmpj <目录> --resume <会话号>；已经开着的（同目录）跳过。
+# 安全：太旧的快照（超过 24 小时）不用；锁屏时不恢复；一次只跑一个。
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CMUX = os.environ.get("ZZ_CMUX_BIN") or shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+CMPJ = os.path.join(os.path.expanduser("~"), ".local", "bin", "cmpj")
+SNAP = os.environ.get("ZZ_SNAPSHOT") or os.path.join(os.path.expanduser("~"), ".zz", "workspaces.json")
+LOCK = os.environ.get("ZZ_RESTORE_LOCK") or "/tmp/zz-restore-workspaces.lock"
+PY = sys.executable
+BUTLER = "zz"
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%H:%M:%S"), msg))
+
+
+def open_cwds():
+    """现在开着的窗口对应的目录"""
+    out = subprocess.run([CMUX, "list-workspaces"], capture_output=True, text=True).stdout
+    refs = [m.group(1) for m in re.finditer(r"^(?:\*?\s*)(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$", out, re.M)]
+    names = {m.group(1): m.group(2).strip() for m in re.finditer(r"^\*?\s*(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$", out, re.M)}
+    tty_of, cur = {}, None
+    for ln in subprocess.run([CMUX, "tree", "--all"], capture_output=True, text=True).stdout.splitlines():
+        m = re.search(r"workspace (workspace:\d+)", ln)
+        if m:
+            cur = m.group(1)
+        t = re.search(r"tty=(\S+)", ln)
+        if t and cur:
+            tty_of[cur] = t.group(1)
+    cwds = set()
+    HOME = os.path.expanduser("~")
+    # 窗口标题里带路径的（"~/audio-zz"、"…/Desktop/某项目"）也算：重启后不少窗口只剩一个 shell，取不到进程目录
+    for ln in subprocess.run([CMUX, "tree", "--all"], capture_output=True, text=True).stdout.splitlines():
+        m = re.search(r'\[terminal\] "(.*?)"(?: \[| tty=|$)', ln)
+        if not m:
+            continue
+        t = m.group(1)
+        p = os.path.join(HOME, t[2:]) if t.startswith("~/") else (os.path.join(HOME, t[2:]) if t.startswith("…/") else None)
+        if p and os.path.isdir(p):
+            cwds.add(p.rstrip("/"))
+    for ref in refs:
+        tty = tty_of.get(ref)
+        if not tty:
+            continue
+        pid = subprocess.run(["ps", "-t", tty, "-o", "pid="], capture_output=True, text=True).stdout.split()
+        if not pid:
+            continue
+        o = subprocess.run(["lsof", "-a", "-p", pid[-1], "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+        for line in o.splitlines():
+            if line.startswith("n"):
+                cwds.add(line[1:])
+    return cwds, names
+
+
+def tree_info():
+    ws_info, cur = {}, None
+    for ln in subprocess.run([CMUX, "tree", "--all"], capture_output=True, text=True).stdout.splitlines():
+        m = re.search(r"workspace (workspace:\d+)", ln)
+        if m:
+            cur = m.group(1)
+            ws_info.setdefault(cur, None)
+        t = re.search(r"tty=(\S+)", ln)
+        if t and cur:
+            ws_info[cur] = t.group(1)
+    return ws_info
+
+
+def butler_attached(info=None):
+    info = info or tree_info()
+    for tty in info.values():
+        if not tty:
+            continue
+        out = subprocess.run(["ps", "-t", tty, "-o", "command="], capture_output=True, text=True).stdout
+        if "attach-session" in out and "zz" in out:
+            return True
+    return False
+
+
+def screen_locked():
+    try:
+        out = subprocess.run([PY, "-c",
+            "import Quartz; d=Quartz.CGSessionCopyCurrentDictionary() or {}; print(d.get('CGSSessionScreenIsLocked'))"],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        return out == "True"
+    except Exception:
+        return False
+
+
+def main(argv):
+    dry = "--dry" in argv
+    if not os.path.exists(SNAP):
+        log("没有快照（%s），不恢复" % SNAP)
+        return 0
+    snap = json.load(open(SNAP, encoding="utf-8"))
+    items = snap.get("items") or []
+    if not items:
+        log("快照里没有窗口，不恢复")
+        return 0
+    age = time.time() - time.mktime(time.strptime(snap.get("at", "1970-01-01 00:00:00"), "%Y-%m-%d %H:%M:%S"))
+    if age > 86400:
+        log("快照是 %.0f 小时前的，太旧，不恢复" % (age / 3600))
+        return 0
+    if not dry:
+        if subprocess.run(["pgrep", "-x", "cmux"], capture_output=True).returncode != 0:
+            log("cmux 没在跑，不恢复")
+            return 0
+        try:
+            cmux_ok = subprocess.run([CMUX, "list-workspaces"], capture_output=True, timeout=5).returncode == 0
+        except Exception:
+            cmux_ok = False
+        if not cmux_ok:
+            log("cmux 无响应，不恢复")
+            return 0
+        if screen_locked():
+            log("屏幕锁着，先不恢复（解锁后再运行一次即可）")
+            return 0
+        if os.path.exists(LOCK) and time.time() - os.path.getmtime(LOCK) < 600:
+            log("另一个恢复正在跑，跳过")
+            return 0
+        open(LOCK, "w").write(str(os.getpid()))
+
+    # 管家自己的窗口：cmux 里应当有一个跑着 tmux attach -t zz 的窗口；没有就建一个
+    if snap.get("butler") and not dry and not butler_attached():
+        log("管家窗口没有接到 tmux 会话，新建一个")
+        subprocess.run([CMUX, "new-workspace", "--name", BUTLER, "--cwd", os.path.join(os.path.expanduser("~"), ".zz"),
+                        "--command", "tmux -u attach-session -t zz", "--focus", "false"],
+                       capture_output=True, timeout=60)
+        time.sleep(2)
+
+    cwds, _ = open_cwds()
+    def is_open(cwd):
+        # 同目录，或者开着的窗口在该目录的子目录里（比如项目的 子目录），都算还开着
+        return any(c == cwd or c.startswith(cwd.rstrip("/") + "/") or cwd.startswith(c.rstrip("/") + "/") for c in cwds)
+
+    todo = [i for i in items if i.get("cwd") and not is_open(i["cwd"])]
+    if not todo:
+        log("快照里的窗口都还开着，不用恢复")
+        return 0
+    for i in todo:
+        args = [CMPJ, i["cwd"]]
+        if i.get("session"):
+            args += ["--resume", i["session"]]
+        log(("（演练）" if dry else "") + "恢复：%s  %s%s" % (i["name"], i["cwd"], "  会话 " + i["session"][:8] if i.get("session") else ""))
+        if not dry:
+            subprocess.run(args, capture_output=True, timeout=120)
+            time.sleep(4)                      # 一个个来，别让 cmux 一次开太多终端
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        rc = main(sys.argv[1:])
+    finally:
+        try:
+            os.remove(LOCK)
+        except OSError:
+            pass
+    sys.exit(rc)

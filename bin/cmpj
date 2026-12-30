@@ -1,0 +1,38 @@
+#!/bin/zsh
+# cmpj —— 在 cmux 新工作区中打开项目并自动启动 bypass 模式的 Claude Code
+# 用法: cmpj <项目路径> [claude 额外参数...]
+# 做了三件事：
+#   1. 预写 ~/.claude.json 的 hasTrustDialogAccepted，跳过"信任文件夹"对话框
+#   2. cmux new-workspace --cwd 项目路径（自动 cd）
+#   3. --command 自动输入 claude --dangerously-skip-permissions 并回车
+set -uo pipefail
+
+if [[ $# -lt 1 ]]; then
+    echo "用法: cmpj <项目路径> [claude 额外参数...]" >&2
+    exit 1
+fi
+
+dir=$(cd "$1" 2>/dev/null && pwd) || { echo "目录不存在: $1" >&2; exit 1; }
+shift
+name=$(basename "$dir")
+
+# 1) 预信任目录（失败不阻塞，大不了手动按一次 Y）
+python3 - "$dir" <<'PY' 2>/dev/null
+import json, sys, os
+path = os.path.realpath(sys.argv[1])
+f = os.path.expanduser('~/.claude.json')
+try:
+    d = json.load(open(f))
+except Exception:
+    sys.exit(0)
+d.setdefault('projects', {}).setdefault(path, {})['hasTrustDialogAccepted'] = True
+try:
+    json.dump(d, open(f, 'w'), indent=2)
+except Exception:
+    pass
+PY
+
+# 2)+3) 开工作区并自动启动 claude（bypass 模式）
+CMUX_BIN="${ZZ_CMUX_BIN:-$(command -v cmux || echo /Applications/cmux.app/Contents/Resources/bin/cmux)}"
+"$CMUX_BIN" new-workspace --name "$name" --cwd "$dir" \
+    --command "claude --dangerously-skip-permissions $*" --focus true

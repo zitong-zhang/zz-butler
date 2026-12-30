@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.bak
+*.log
+*.tmp
+workspaces.json
+events/
+bg-projects/
+feishu/
+alerts.md
+history-projects.md
+last-restore.md
+config.json
+providers.json
+.env
+*.local.*

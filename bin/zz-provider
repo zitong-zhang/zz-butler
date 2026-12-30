@@ -1,0 +1,299 @@
+#!/usr/bin/python3
+# zz-provider —— 供应商（接口 + 密钥 + 模型对应）的登记簿和切换器。
+#
+# 为什么要有它：CC Switch 只认它自己那几个供应商，换一次接口还会把全局设置里它不认识的东西冲掉
+# （12-10 冲掉钩子和三项设置、12-12 又冲掉一次）。这个工具自己做一本账：
+#   - 接口地址、模型对应写在 ~/.config/zz-providers/providers.json（0600）
+#   - 密钥只放 macOS 钥匙串，服务名 zz-provider-<名字>，任何文件里都不出现
+#   - 切换时只改要改的那几项，别的设置原样保留，改之前先备份
+#
+# 用法：
+#   zz-provider add <名字> --base-url <地址> [--models default=…,opus=…,sonnet=…,haiku=…] [--note <备注>]
+#       只在登记簿里加一条；密钥要自己放进钥匙串（命令会打印出来，自己在终端里执行）
+#   zz-provider list                看登记了哪些、密钥在不在、模型怎么对应
+#   zz-provider show <名字>         看一个供应商的详情
+#   zz-provider setkey <名字>       打印把密钥放进钥匙串的命令（不用把密钥给管家）
+#   zz-provider use <名字> [--dir <目录>]
+#       不带 --dir：切全局（~/.claude/settings.json）
+#       带 --dir：只给那个目录用（写 <目录>/.claude/settings.local.json，不碰全局）
+#   zz-provider current             现在的全局设置是哪个供应商
+#   zz-provider import-ccswitch     把 CC Switch 里已有的供应商导进来（密钥转存钥匙串）
+#
+# 密钥放进钥匙串（用户自己执行，密钥**不要**发到对话里）：
+#   security add-generic-password -U -a "$USER" -s zz-provider-<名字> -w
+#   （-w 后面不写值，回车后会提示输入，输入时屏幕不显示）
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.path.join(HOME, ".config", "zz-providers")
+CONF = os.path.join(CONF_DIR, "providers.json")
+GLOBAL = os.path.join(HOME, ".claude", "settings.json")
+CCSWITCH_DB = os.path.join(HOME, ".cc-switch", "cc-switch.db")
+ACCOUNT = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+MODEL_ENVS = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+              "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]
+FABLE_MODEL_ENV = "ANTHROPIC_DEFAULT_FABLE_MODEL"
+
+
+def load():
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"providers": {}}
+
+
+def save(reg):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = CONF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONF)
+
+
+def keychain_get(name):
+    p = subprocess.run(["security", "find-generic-password", "-a", ACCOUNT,
+                        "-s", "zz-provider-" + name, "-w"], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def keychain_put(name, token):
+    subprocess.run(["security", "add-generic-password", "-U", "-a", ACCOUNT,
+                    "-s", "zz-provider-" + name, "-w", token],
+                   capture_output=True, text=True)
+
+
+def model_envs(p):
+    """供应商登记里的 models → {环境变量: 模型名}"""
+    m = p.get("models") or {}
+    d = m.get("default") or m.get("opus") or m.get("sonnet")
+    out = {k: m.get(slot, d)
+           for k, slot in zip(MODEL_ENVS, ["model", "opus", "sonnet", "haiku"]) if m.get(slot, d)}
+    if d:
+        out[FABLE_MODEL_ENV] = m.get("fable", d)
+    return out
+
+
+def write_settings(path, p, token, backup):
+    """只改接口、密钥、模型这几项，其余原样保留；改之前备份"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    if backup and os.path.exists(path):
+        b = path + ".bak-" + time.strftime("%Y%m%d-%H%M%S") + "-zzprovider"
+        shutil.copy2(path, b)
+    env = dict(s.get("env") or {})
+    env["ANTHROPIC_BASE_URL"] = p["base_url"]
+    env["ANTHROPIC_AUTH_TOKEN"] = token
+    for k, v in model_envs(p).items():
+        env[k] = v
+    for k, v in (p.get("extra_env") or {}).items():   # 这家接口的额外环境变量（如超时、压缩窗口）
+        env[k] = v
+    for k in ["ANTHROPIC_API_KEY"]:                 # 别让别的密钥抢走优先权
+        env.pop(k, None)
+    s["env"] = env
+    s["model"] = "opus"                             # 别名走 ANTHROPIC_DEFAULT_OPUS_MODEL
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)                            # 里面有密钥
+    os.replace(tmp, path)
+    return s
+
+
+def cmd_add(argv):
+    if not argv:
+        sys.exit("用法：zz-provider add <名字> --base-url <地址> [--models default=…,opus=…]")
+    name, base, models, note, extra = argv[0], None, {}, "", {}
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--base-url" and i + 1 < len(argv):
+            base = argv[i + 1]; i += 2
+        elif argv[i] == "--models" and i + 1 < len(argv):
+            for kv in argv[i + 1].split(","):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    models[k.strip()] = v.strip()
+            i += 2
+        elif argv[i] == "--note" and i + 1 < len(argv):
+            note = argv[i + 1]; i += 2
+        elif argv[i] == "--extra-env" and i + 1 < len(argv):
+            for kv in argv[i + 1].split(","):
+                if "=" in kv:
+                    k2, v2 = kv.split("=", 1)
+                    extra[k2.strip()] = v2.strip()
+            i += 2
+        else:
+            i += 1
+    if not base:
+        sys.exit("没给 --base-url")
+    reg = load()
+    old = reg["providers"].get(name) or {}
+    entry = {"base_url": base,
+             "models": models or old.get("models") or {},
+             "note": note or old.get("note", ""),
+             "added": old.get("added") or time.strftime("%Y-%m-%d")}
+    if extra or old.get("extra_env"):
+        entry["extra_env"] = extra or old.get("extra_env")
+    reg["providers"][name] = entry
+    save(reg)
+    print("已登记：%s（%s）" % (name, base))
+    if not keychain_get(name):
+        print("钥匙串里还没有它的密钥。自己在终端里执行下面这条，按提示输入（屏幕不显示、不发到对话里）：")
+        print("  security add-generic-password -U -a %s -s zz-provider-%s -w" % (ACCOUNT, name))
+
+
+def cmd_setkey(argv):
+    if not argv:
+        sys.exit("用法：zz-provider setkey <名字>")
+    name = argv[0]
+    if name not in load()["providers"]:
+        sys.exit("没登记过这个供应商：%s" % name)
+    print("在终端里执行下面这条，按提示输入密钥（屏幕不显示）：")
+    print("  security add-generic-password -U -a %s -s zz-provider-%s -w" % (ACCOUNT, name))
+    print("放好后运行 zz-provider list 确认“密钥在”。")
+
+
+def cmd_list(argv):
+    reg = load()
+    ps = reg.get("providers") or {}
+    if not ps:
+        print("还没有登记任何供应商。用 zz-provider add 加一个。")
+        return
+    cur = current_name()
+    print("%-14s %-6s %-6s %-46s %s" % ("名字", "密钥", "当前", "接口地址", "模型对应"))
+    for name, p in ps.items():
+        key = "在" if keychain_get(name) else "缺"
+        mark = "←" if name == cur else ""
+        models = ", ".join("%s=%s" % (k, v) for k, v in (p.get("models") or {}).items()) or "（未设）"
+        print("%-14s %-6s %-6s %-46s %s" % (name, key, mark, p.get("base_url", ""), models))
+
+
+def cmd_show(argv):
+    name = argv[0] if argv else ""
+    p = (load()["providers"] or {}).get(name)
+    if not p:
+        sys.exit("没登记过这个供应商：%s" % name)
+    print("名字：", name)
+    print("接口：", p.get("base_url"))
+    print("密钥：", "钥匙串里有" if keychain_get(name) else "钥匙串里没有（zz-provider setkey %s）" % name)
+    print("模型：", json.dumps(p.get("models") or {}, ensure_ascii=False))
+    if p.get("note"):
+        print("备注：", p["note"])
+    print("登记：", p.get("added", ""))
+
+
+def cmd_use(argv):
+    if not argv:
+        sys.exit("用法：zz-provider use <名字> [--dir <目录>]")
+    name, target_dir = argv[0], None
+    if "--dir" in argv:
+        i = argv.index("--dir")
+        target_dir = argv[i + 1] if i + 1 < len(argv) else None
+        if not target_dir:
+            sys.exit("--dir 后面要给目录")
+    p = (load()["providers"] or {}).get(name)
+    if not p:
+        sys.exit("没登记过这个供应商：%s" % name)
+    token = keychain_get(name)
+    if not token:
+        sys.exit("钥匙串里没有 %s 的密钥。先 zz-provider setkey %s，放好再来。" % (name, name))
+    if target_dir:
+        path = os.path.join(os.path.expanduser(target_dir), ".claude", "settings.local.json")
+        write_settings(path, p, token, backup=True)
+        print("已把 %s 设给：%s" % (name, os.path.dirname(os.path.dirname(path))))
+        print("只对这一目录新开的会话生效；已经开着的会话不变。")
+    else:
+        write_settings(GLOBAL, p, token, backup=True)
+        print("已把全局设置切到：%s（%s）" % (name, p["base_url"]))
+        print("新开的会话生效；已经开着的会话不变。改前的设置备份在同目录 .bak-* 里。")
+
+
+def current_name():
+    try:
+        with open(GLOBAL, encoding="utf-8") as f:
+            cur = (json.load(f).get("env") or {}).get("ANTHROPIC_BASE_URL", "")
+    except (OSError, ValueError):
+        return None
+    for name, p in (load().get("providers") or {}).items():
+        if p.get("base_url", "").rstrip("/") == cur.rstrip("/"):
+            return name
+    return None
+
+
+def cmd_current(argv):
+    cur = current_name()
+    if cur:
+        print("全局现在是：%s" % cur)
+    else:
+        try:
+            with open(GLOBAL, encoding="utf-8") as f:
+                url = (json.load(f).get("env") or {}).get("ANTHROPIC_BASE_URL", "")
+        except (OSError, ValueError):
+            url = ""
+        print("全局现在用的接口不在登记簿里：%s" % (url or "（没设）"))
+
+
+def cmd_import(argv):
+    """把 CC Switch 数据库里的供应商（含密钥）导入：密钥进钥匙串，登记簿只记地址和模型"""
+    import sqlite3
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % CCSWITCH_DB, uri=True)
+        rows = c.execute("select name, settings_config from providers").fetchall()
+    except Exception as e:
+        sys.exit("读不了 CC Switch 的数据库：%r" % e)
+    reg = load()
+    n = 0
+    for name, cfg in rows:
+        try:
+            d = json.loads(cfg)
+        except ValueError:
+            continue
+        env = d.get("env") or {}
+        base = env.get("ANTHROPIC_BASE_URL")
+        token = env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")
+        if not base or not token:
+            continue
+        models = {"default": env.get("ANTHROPIC_MODEL") or env.get("ANTHROPIC_DEFAULT_OPUS_MODEL")}
+        for slot, key in [("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"), ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+                          ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL")]:
+            if env.get(key):
+                models[slot] = env[key]
+        models = {k: v for k, v in models.items() if v}
+        reg["providers"][name] = {"base_url": base, "models": models,
+                                  "note": "从 CC Switch 导入", "added": time.strftime("%Y-%m-%d")}
+        keychain_put(name, token)
+        n += 1
+    save(reg)
+    print("从 CC Switch 导入了 %d 个供应商；密钥已转存钥匙串（服务名 zz-provider-<名字>）。" % n)
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {"add": cmd_add, "list": cmd_list, "show": cmd_show, "use": cmd_use,
+             "current": cmd_current, "import-ccswitch": cmd_import, "setkey": cmd_setkey}
+    if cmd in ("help", "-h", "--help"):
+        print(__doc__)
+        return 0
+    if cmd not in table:
+        sys.exit("不认识的子命令：%s（zz-provider help 看用法）" % cmd)
+    table[cmd](rest)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

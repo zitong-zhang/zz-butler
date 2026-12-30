@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# zz-workspaces-snapshot —— 记下 cmux 里开着哪些窗口（名字、目录、会话号、管家窗口），供重启后 zz-restore-workspaces 恢复。
+# 可由 launchd 定时跑，zz 命令里也会顺手跑一次。
+# 只读：不碰任何会话、不改配置。输出 ~/.zz/workspaces.json。
+#
+# 目录怎么认（按可靠程度）：
+#   1. 窗口里有 claude 进程 → 取它的工作目录，会话号从它的命令行（--resume）或该目录最新的会话记录里取；
+#   2. 窗口里 claude 没起来（重启后常见）→ 用 cmux 里该窗口的标题："~/音频" 直接展开，"…/Desktop/某项目" 补上家目录的路径。
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CMUX = os.environ.get("ZZ_CMUX_BIN") or shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+HOME = os.path.expanduser("~")
+OUT = os.path.join(HOME, ".zz", "workspaces.json")
+BUTLER = "zz"
+
+
+def run(*args, timeout=20):
+    try:
+        return subprocess.run([CMUX, *args], capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def is_butler(name):
+    return name == BUTLER or name.split()[-1:] == ["'%s'" % BUTLER]
+
+
+def tree_map():
+    """workspace ref → {'tty':…, 'titles':[…]}; 以及 tty → 命令行列表"""
+    ws_info, cur = {}, None
+    for ln in run("tree", "--all").splitlines():
+        m = re.search(r"workspace (workspace:\d+)", ln)
+        if m:
+            cur = m.group(1)
+            ws_info.setdefault(cur, {"tty": None, "titles": []})
+        if not cur:
+            continue
+        t = re.search(r"tty=(\S+)", ln)
+        if t:
+            ws_info[cur]["tty"] = t.group(1)
+        s = re.search(r'\[terminal\] "(.*?)"(?: \[| tty=|$)', ln)
+        if s:
+            ws_info[cur]["titles"].append(s.group(1))
+    return ws_info
+
+
+def newest_session_by_cwd():
+    newest = {}
+    for f in sorted(glob.glob(os.path.join(HOME, ".claude", "projects", "*", "*.jsonl")),
+                    key=os.path.getmtime, reverse=True):
+        try:
+            with open(f, "rb") as fh:
+                head = fh.read(6000)
+        except OSError:
+            continue
+        cwd = None
+        for raw in head.split(b"\n")[:8]:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("cwd"):
+                cwd = d["cwd"]
+                break
+        if cwd and cwd not in newest:
+            newest[cwd] = {"session": os.path.basename(f)[:-6], "at": os.path.getmtime(f)}
+    return newest
+
+
+def dir_from_title(title, known_cwds=()):
+    """窗口标题里的路径 → 目录。认两种：~/… 和 …/…（前面被截掉的家目录部分）"""
+    if title.startswith("~/"):
+        p = os.path.join(HOME, title[2:])
+        return p if os.path.isdir(p) else None
+    if title.startswith("…/"):
+        tail = title[2:]
+        p = os.path.join(HOME, tail)
+        if os.path.isdir(p):
+            return p
+        # 截断掉了中间的一两层（比如 Desktop/教学 只留了 教学）：拿已知的会话目录按结尾匹配，最长的算
+        hits = [c for c in known_cwds if c.endswith("/" + tail)]
+        return max(hits, key=len) if hits else None
+    return None
+
+
+def session_from_events():
+    """项目事件记录里有每一轮的目录和会话号（~/.zz/events/）。优先用它们，比翻会话文件快"""
+    out = {}
+    ev_dir = os.path.join(HOME, ".zz", "events")
+    try:
+        names = os.listdir(ev_dir)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(ev_dir, n), encoding="utf-8") as fh:
+                ev = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        cwd, sid = ev.get("cwd"), ev.get("session_id")
+        ts = ev.get("ts") or os.path.getmtime(os.path.join(ev_dir, n))
+        if cwd and sid and (cwd not in out or ts > out[cwd]["at"]):
+            out[cwd] = {"session": sid, "at": ts}
+    return out
+
+
+def session_belongs(sid, cwd):
+    """核对会话号确实是这个目录下的会话（防止把别的会话的号记进来）。
+    Claude Code 把工作目录编成会话文件夹名：字母数字和 - 保留，其余每个字符都换成 -（/ 也是）"""
+    if not sid:
+        return False
+    enc = re.sub(r"[^A-Za-z0-9-]", "-", cwd)
+    for f in glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid + ".jsonl")):
+        if os.path.basename(os.path.dirname(f)) == enc:
+            return True
+    return False
+
+
+def main():
+    workspaces = []
+    for line in run("list-workspaces").splitlines():
+        m = re.match(r"^\*?\s*(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$", line)
+        if m:
+            workspaces.append({"ref": m.group(1), "name": m.group(2).strip()})
+    if not workspaces:
+        print("cmux 里没有工作区，这一轮不记", file=sys.stderr)
+        return 1
+    info = tree_map()
+    newest = session_from_events()                    # 记录里的目录→会话号
+    for cwd, v in newest_session_by_cwd().items():
+        if cwd not in newest:                         # 记录里没有的老项目，再翻会话文件兜底
+            newest[cwd] = v
+
+    items, butler = [], None
+    for ws in workspaces:
+        w = info.get(ws["ref"]) or {}
+        tty = w.get("tty")
+        cmds = []
+        if tty:
+            ps = subprocess.run(["ps", "-t", tty, "-o", "pid=,command="], capture_output=True, text=True).stdout
+            cmds = [l.strip().split(None, 1) for l in ps.splitlines() if l.strip()]
+        if is_butler(ws["name"]):
+            butler = {"butler": True,
+                      "attach": any("attach-session" in c[1] and "zz" in c[1] for c in cmds if len(c) == 2)}
+            continue
+        pid = claude = None
+        for c in cmds:
+            if len(c) == 2 and re.search(r"(^|/)claude(/| |$)", c[1]):
+                pid, claude = c[0], c[1]
+        cwd = None
+        if pid:
+            out = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+            cwd = next((l[1:] for l in out.splitlines() if l.startswith("n")), None)
+        if not cwd:
+            for title in w.get("titles", []):
+                cwd = dir_from_title(title, newest.keys())
+                if cwd:
+                    break
+        if not cwd:
+            # 标题里没有路径（比如带状态图标的「✳ 某项目名」）：拿窗口名去已知的项目目录里对
+            key = re.sub(r"[\s✳✻●]+", "", ws["name"])
+            hits = [c for c in newest if key and len(key) >= 3 and key in os.path.basename(c)]
+            if len(hits) == 1:
+                cwd = hits[0]
+        if not cwd or cwd == HOME or not cwd.startswith(HOME):
+            continue
+        sid = None
+        if claude:
+            m = re.search(r"--resume (\S+)", claude)
+            sid = m.group(1) if m else None
+        if not sid:
+            sid = (newest.get(cwd) or {}).get("session")
+        if not session_belongs(sid, cwd):
+            sid = None                      # 对不上就不要，恢复时开新会话，也比接错强
+        items.append({"name": ws["name"], "cwd": cwd, "session": sid})
+
+    # 别把快照越记越少：刚开机那会儿 cmux 只恢复了一部分窗口，这时记下来会把完整的旧快照冲掉。
+    # 新记的比旧少、而旧快照还不到 6 小时，就保留旧的（强制刷新用 ZZ_SNAPSHOT_FORCE=1）
+    prev = None
+    try:
+        prev = json.load(open(OUT, encoding="utf-8"))
+    except Exception:
+        pass
+    if prev and not os.environ.get("ZZ_SNAPSHOT_FORCE"):
+        try:
+            age = time.time() - time.mktime(time.strptime(prev.get("at", "1970-01-01 00:00:00"), "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            age = 10 ** 9
+        if len(items) < len(prev.get("items") or []) and age < 6 * 3600:
+            print("现在只看到 %d 个窗口，旧快照有 %d 个且不到 6 小时，保留旧的" % (len(items), len(prev.get("items") or [])))
+            return 0
+
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "butler": butler, "items": items},
+                  fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, OUT)
+    print("记下 %d 个窗口：%s" % (len(items), "、".join(i["name"][:20] for i in items)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

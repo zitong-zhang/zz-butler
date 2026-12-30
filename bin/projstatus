@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+# projstatus —— 实时项目状态：按类别分组（学术/行政/教学/智库/其他）
+# 用法: projstatus          无参数，扫所有工作区
+# 数据源: cmux list-workspaces + tree(tty→cwd) 认窗口；状态优先取项目事件记录 ~/.zz/events/
+#         （每个项目每轮结束由全局 Stop 钩子写一条，2026-12-13 起），没有记录的才退回读屏幕
+# 分类: ~/.config/projstatus.json —— name_rules(名字包含,优先) > path_rules(cwd 最长前缀)
+#       未匹配 → ❔未分类（管家汇报时问用户一次，写入 json 长期生效）
+# 设计: 按需触发、一句话深度（与用户 2026-11-23 讨论定案）；深挖用 projreport
+import json, os, re, shutil, subprocess, sys, datetime
+
+CMUX = shutil.which('cmux')
+if not CMUX:
+    sys.exit('找不到 cmux CLI')
+
+CONF = os.path.expanduser('~/.config/projstatus.json')
+try:
+    with open(CONF) as f:
+        RULES = json.load(f)
+except (OSError, ValueError):
+    RULES = {"path_rules": {}, "name_rules": {},
+             "category_order": ["学术", "行政", "教学", "智库", "其他", "❔ 未分类"]}
+
+def run(*args):
+    return subprocess.run([CMUX, *args], capture_output=True, text=True).stdout
+
+def sh(cmd):
+    return subprocess.run(cmd, capture_output=True, shell=True, text=True).stdout.strip()
+
+# ---- 1. 工作区列表 ----
+workspaces = []
+for line in run('list-workspaces').splitlines():
+    m = re.match(r'^(\*?)\s*(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$', line)
+    if m:
+        workspaces.append({'ref': m.group(2), 'name': m.group(3).strip(), 'sel': bool(m.group(1))})
+if not workspaces:
+    sys.exit('cmux 里没有工作区')
+
+# 管家住在 tmux 会话 zz，cmux 里名为 zz 的工作区只是它的电脑端视图。按名字认，不看当前选中的是哪个
+# （2026-12-01 改：原来看“当前选中”，结果用户切到哪个项目，哪个项目就被当成管家而不列出来）
+BUTLER = 'zz'
+
+# ---- 2. tree 解析 workspace → tty → 进程 cwd ----
+tty_of, cur = {}, None
+for ln in run('tree', '--all').splitlines():
+    m = re.search(r'workspace (workspace:\d+)', ln)
+    if m:
+        cur = m.group(1)
+    t = re.search(r'tty=(\S+)', ln)
+    if t and cur:
+        tty_of[cur] = t.group(1)
+
+def cwd_of(ws):
+    tty = tty_of.get(ws)
+    if not tty:
+        return None
+    pid = sh(f'ps -t {tty} -o pid= | tail -1')
+    if not pid.isdigit():
+        return None
+    return sh(f'lsof -a -p {pid} -d cwd -Fn 2>/dev/null | grep "^n" | cut -c2-') or None
+
+def categorize(name, cwd):
+    for kw, cat in RULES.get('name_rules', {}).items():
+        if kw in name:
+            return cat
+    if cwd:
+        best, blen = None, 0
+        for prefix, cat in RULES.get('path_rules', {}).items():
+            if cwd.startswith(prefix) and len(prefix) > blen:
+                best, blen = cat, len(prefix)
+        if best:
+            return best
+    return '❔ 未分类'
+
+# ---- 2.5 项目事件记录：cwd → 最新一条（时间、摘要、状态） ----
+EVENTS = os.path.expanduser('~/.zz/events')
+event_of = {}
+try:
+    for fn in os.listdir(EVENTS):
+        if not fn.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(EVENTS, fn), encoding='utf-8') as fh:
+                ev = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        cwd = ev.get('cwd')
+        if not cwd:
+            continue
+        ts = ev.get('ts') or os.path.getmtime(os.path.join(EVENTS, fn))
+        if cwd not in event_of or ts > event_of[cwd]['ts']:
+            event_of[cwd] = {'ts': ts, 'summary': (ev.get('summary') or '').strip(),
+                             'kind': ev.get('kind') or 'end', 'session': ev.get('session_id')}
+except OSError:
+    pass
+
+event_by_name = {}
+for _cwd, _ev in event_of.items():
+    _name = (_ev.get('project') or os.path.basename(_cwd)).strip()
+    if _name and (_name not in event_by_name or _ev['ts'] > event_by_name[_name]['ts']):
+        event_by_name[_name] = _ev
+    _ev['project'] = _name
+
+def event_for(cwd, wsname):
+    """先按目录找，目录认不出再按项目名找（窗口里的会话重启后没起来时目录取不到）"""
+    if cwd:
+        ev = event_of.get(cwd)
+        if ev:
+            return ev
+        # 窗口停在子目录（比如 子目录）时，取它所在项目的记录
+        hits = [(k, v) for k, v in event_of.items() if cwd.startswith(k.rstrip('/') + '/')]
+        if hits:
+            return max(hits, key=lambda kv: kv[1]['ts'])[1]
+    key = re.sub(r'^[❔✳✻●\s]+', '', wsname or '').strip()
+    if not key:
+        return None
+    for pname, ev in event_by_name.items():
+        if len(pname) >= 3 and (pname in key or key.endswith(pname) or key in pname):
+            return ev
+    return None
+
+def from_event(cwd, wsname=None):
+    """用记录里的最后一轮摘要做状态；记录太旧（超过 7 天）或者没有就返回 None"""
+    ev = event_for(cwd, wsname)
+    if not ev or not ev['summary']:
+        return None
+    age = datetime.datetime.now().timestamp() - ev['ts']
+    if age > 7 * 86400:
+        return None
+    t = datetime.datetime.fromtimestamp(ev['ts'])
+    when = t.strftime('%H:%M') if t.date() == datetime.date.today() else t.strftime('%m-%d %H:%M')
+    tag = {'end': '完成', 'error': '报错', 'interrupted': '被打断'}.get(ev['kind'], '完成')
+    return re.sub(r'\s+', ' ', ev['summary'])[:260] + f'（{when} {tag}）'
+
+# ---- 3. 每个工作区取状态：先看记录，没有再读屏幕 ----
+def grab(ref, cwd=None, wsname=None):
+    screen = run('read-screen', '--workspace', ref, '--lines', '60')
+    recap, done_at = None, None
+    lines = screen.splitlines()
+    for i, ln in enumerate(lines):
+        if '※ recap:' in ln:
+            recap = ln.split('※ recap:', 1)[1].strip()
+            for nxt in lines[i+1:i+5]:            # recap 可能折行
+                if not nxt.strip() or re.search(r'\(?turn\s*off', nxt) or nxt.startswith('─'):
+                    break
+                recap += nxt.strip()
+            recap = re.sub(r'\s*\(?\s*turn\s*off[^)]*\)?\s*$', '', recap)
+        m = re.search(r'· done (\d{1,2}:\d{2}\s*[AP]M)', ln)
+        if m:
+            done_at = m.group(1)
+    if 'esc to interrupt' in screen:
+        head = next((l.strip() for l in reversed(lines) if l.strip()), '')
+        return '正在干活…'
+    if cwd or wsname:
+        ev = from_event(cwd, wsname)
+        if ev:
+            return ev
+    if recap:
+        suffix = f'（{done_at} 完成）' if done_at else ''
+        return recap + suffix
+    if screen.strip():
+        head = next((l.strip() for l in reversed(lines) if l.strip()), '')
+        return f'空闲（{head[:36]}）'
+    return '屏幕空白/无会话'
+
+def cjk_width(s):
+    return sum(2 if ord(c) > 0x2E80 else 1 for c in s)
+
+def is_butler(name):
+    # 管家工作区的名字是 zz；经 cmux 打开时名字可能变成命令本身（如 'tmux' 'attach' '-t' 'zz'），按最后一个词认
+    return name == BUTLER or name.split()[-1:] == ["'%s'" % BUTLER]
+
+
+items = []
+for ws in workspaces:
+    if is_butler(ws['name']):
+        continue                                    # 管家自己最后单独列
+    cwd = cwd_of(ws['ref'])
+    status = grab(ws['ref'], cwd, ws['name'])
+    items.append((categorize(ws['name'], cwd), ws['ref'], ws['name'], status))
+
+# ---- 4. 按类别分组输出 ----
+now = datetime.datetime.now().strftime('%m-%d %H:%M')
+sel = next((w for w in workspaces if is_butler(w['name'])), None)
+print(f'开着 {len(workspaces)} 个工作区（{now} 扫描）：')
+order = RULES.get('category_order', ["学术", "行政", "教学", "智库", "其他", "❔ 未分类"])
+buckets = {c: [] for c in order}
+for cat, ref, name, status in items:
+    buckets.setdefault(cat, []).append((ref, name, status))
+for cat in order:
+    if not buckets.get(cat):
+        continue
+    print(f'\n【{cat}】')
+    for ref, name, status in buckets[cat]:
+        pad = name + ' ' * max(1, 24 - cjk_width(name))
+        print(f'  {ref:<13}{pad}— {status}')
+if sel:
+    print(f'\n—— workspace 里还有管家（{sel["ref"]} {sel["name"]}）正在响应你')
+unfiled = [f'{r} {n}' for c, r, n, _ in items if c == '❔ 未分类']
+if unfiled:
+    print(f'※ 未分类待定：{"、".join(unfiled)} —— 归类后写入 ~/.config/projstatus.json')

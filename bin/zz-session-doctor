@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+# zz-session-doctor —— 给一个项目（或一个会话号）查旧会话记录里有没有“换了模型就会出事”的东西。
+#
+# 为什么有它：给长会话跨接口/跨模型切换供应商时，旧会话恢复后可能立刻报 400
+# “invalid parameter”。原因往往不是上下文太长，而是旧记录里残留了非标准内容块
+# （如早期 MCP 工具留下的 mcp_tool_use / mcp_tool_result），校验严格的第三方兼容接口不认这种块。
+# 换模型=把旧历史原样发给新模型，历史里有什么，新模型就得咽得下什么。
+#
+# 用法：
+#   zz-session-doctor <项目目录> [--session 会话号]    查这个项目最近的会话（或指定的那个）
+#   zz-session-doctor --all                            查所有最近 3 天改过的会话，只报有问题的
+#   zz-session-doctor <项目目录> --fix                  把非标准块改写成标准块，另存为 <会话号>-fixed.jsonl，
+#                                                      原记录不动；然后可用 claude --resume <新会话号> 试
+# 退出码：0 干净；1 有需要留意的块；2 用不了（找不到会话）
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+PROJECTS = os.path.expanduser("~/.claude/projects")
+STANDARD = {"text", "thinking", "tool_use", "tool_result", "image", "redacted_thinking",
+            "server_tool_use", "web_search_tool_result", "document"}
+
+
+def blocks_of(content):
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict):
+                t = b.get("type")
+                if t:
+                    yield t, b
+
+
+def scan(path):
+    found = {}
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        # 只看发出去的对话里的块；工具调用本身（toolUseResult 之类）不算
+        if d.get("type") not in ("assistant", "user"):
+            continue
+        m = d.get("message") or {}
+        for t, b in blocks_of(m.get("content")):
+            if t not in STANDARD:
+                found.setdefault(t, 0)
+                found[t] += 1
+    return found
+
+
+def fix(path):
+    """把 mcp_tool_use → tool_use、mcp_tool_result → tool_result（外层包成 user 消息里的 tool_result），
+    另存一份 -fixed.jsonl。保守：只动这两种块，其余原样。"""
+    new_id = "f1000000-0000-0000-0000-" + "%012x" % int(time.time() % (16 ** 12))
+    old_id = os.path.basename(path)[:-6]
+    out = os.path.join(os.path.dirname(path), new_id + ".jsonl")
+    n = 0
+    with open(out, "w", encoding="utf-8") as fh:
+        for line in open(path, encoding="utf-8", errors="ignore"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                fh.write(line)
+                continue
+            if d.get("type") == "assistant":
+                c = (d.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    keep, results = [], []
+                    for b in c:
+                        if isinstance(b, dict) and b.get("type") == "mcp_tool_use":
+                            nb = {"type": "tool_use", "id": b.get("id"), "name": b.get("name"), "input": b.get("input", {})}
+                            keep.append(nb)
+                            n += 1
+                        elif isinstance(b, dict) and b.get("type") == "mcp_tool_result":
+                            results.append({"type": "tool_result", "tool_use_id": b.get("tool_use_id"),
+                                            "content": b.get("content", ""), "is_error": b.get("is_error", False)})
+                            n += 1
+                        else:
+                            keep.append(b)
+                    d["message"]["content"] = keep
+                    fh.write(json.dumps(d, ensure_ascii=False) + "\n")
+                    if results:
+                        # 工具结果在协议里要放在 user 消息里
+                        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": results},
+                                             "uuid": new_id + "-r%d" % n, "timestamp": d.get("timestamp"),
+                                             "sessionId": new_id, "cwd": d.get("cwd")}, ensure_ascii=False) + "\n")
+                    continue
+            s = line.replace(old_id, new_id)
+            d2 = json.loads(s) if s.strip().startswith("{") else None
+            if d2 is not None and d2.get("sessionId"):
+                d2["sessionId"] = new_id
+                fh.write(json.dumps(d2, ensure_ascii=False) + "\n")
+            else:
+                fh.write(s)
+    return out, n
+
+
+def sessions_of(cwd=None):
+    rows = []
+    for f in glob.glob(os.path.join(PROJECTS, "*", "*.jsonl")):
+        if cwd:
+            enc = re.sub(r"[^A-Za-z0-9-]", "-", cwd)
+            if os.path.basename(os.path.dirname(f)) != enc and not _has_cwd(f, cwd):
+                continue
+        rows.append((os.path.getmtime(f), f))
+    return sorted(rows)
+
+
+def _has_cwd(f, cwd):
+    try:
+        with open(f, "rb") as fh:
+            head = fh.read(8000)
+        return cwd.encode() in head
+    except OSError:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("target", nargs="?", help="项目目录")
+    ap.add_argument("--session", help="会话号")
+    ap.add_argument("--all", action="store_true", help="查所有最近 3 天改过的会话")
+    ap.add_argument("--fix", action="store_true", help="写一份改成标准块的副本（原文件不动）")
+    a = ap.parse_args()
+
+    if a.session:
+        fs = glob.glob(os.path.join(PROJECTS, "*", a.session + ".jsonl"))
+        if not fs:
+            sys.exit("找不到会话 %s" % a.session)
+        targets = [(os.path.getmtime(fs[0]), fs[0])]
+    elif a.all:
+        targets = [t for t in sessions_of() if time.time() - t[0] < 3 * 86400]
+    elif a.target:
+        d = os.path.abspath(os.path.expanduser(a.target))
+        if not os.path.isdir(d):
+            sys.exit("目录不存在：%s" % d)
+        targets = sessions_of(d)[-3:]
+        if not targets:
+            sys.exit("这个目录没有会话记录")
+    else:
+        ap.print_help()
+        return 0
+
+    bad = 0
+    for m, f in targets:
+        found = scan(f)
+        odd = {k: v for k, v in found.items() if k not in STANDARD}
+        if a.all and not odd:
+            continue
+        print("%s  (%s)" % (os.path.basename(f)[:-6], time.strftime("%m-%d %H:%M", time.localtime(m))))
+        if not odd:
+            print("  内容块都标准，换模型没发现会绊脚的东西。")
+        else:
+            print("  ⚠ 有非标准内容块：%s —— 换到校验严格的接口（部分第三方 Anthropic 兼容接口）会报 400 invalid parameter。" % odd)
+            bad += 1
+            if a.fix:
+                out, n = fix(f)
+                print("  已改写成标准块 %d 处，另存为 %s" % (n, os.path.basename(out)))
+                print("  试：claude --dangerously-skip-permissions --resume %s" % os.path.basename(out)[:-6])
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

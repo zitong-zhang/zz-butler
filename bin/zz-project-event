@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# zz-project-event —— Claude Code 的 Stop 钩子（挂在全局 settings.json 上，对每个项目的会话生效）：
+# 每一轮回复结束时，把这一轮最终回复的摘要写成 ~/.zz/events/ 下的一个小文件，只记事实，不做判断。
+#
+# 设计要点：
+# - 只写文件，不往任何会话里发消息。各项目随时可能结束一轮，直接往管家输入框里发字会撞上正在打字的内容。
+# - 钩子里什么都不能出错、不能慢：任何异常都静默退出，读会话记录只读文件末尾几 MB。
+# - 只记两种客观状态：接口报错记成 error，被用户打断记成 interrupted，其余都是 end。
+#   2026-12-07 去掉了原先按关键词猜“是不是在等用户出手”的粗判：用户不要，而且猜得不准。
+# - 管家自己的会话（cwd 是 ~/.zz）不记，否则每轮都会给自己留事件。
+# - 自测：ZZ_EVENT_DIR=/tmp/xxx zz-project-event < 输入.json，见文件末尾示例。
+import json, os, random, re, sys, time
+
+EVENTS = os.environ.get('ZZ_EVENT_DIR') or os.path.expanduser('~/.zz/events')
+BUTLER = os.path.realpath(os.path.expanduser('~/.zz'))
+TAIL_BYTES = 4_000_000            # 只读会话记录末尾这么多字节
+KEEP_DAYS = 7
+
+
+def tail_lines(path):
+    size = os.path.getsize(path)
+    with open(path, 'rb') as f:
+        if size > TAIL_BYTES:
+            f.seek(size - TAIL_BYTES)
+        data = f.read()
+    lines = data.split(b'\n')
+    if size > TAIL_BYTES:
+        lines = lines[1:]              # 第一行多半被截断了
+    return lines
+
+
+def last_reply(path):
+    """取最后一次工具调用（或用户消息）之后的所有助手文字，倒着读，遇到主线的用户记录就停"""
+    texts, kind = [], 'end'
+    for raw in reversed(tail_lines(path)):
+        if len(raw) < 2:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue                  # 被截断或还没写完的行
+        if d.get('isSidechain'):
+            continue                  # 子代理的记录不算
+        t = d.get('type')
+        if t == 'user':
+            if b'[Request interrupted' in raw:
+                kind = 'interrupted'  # 这一轮停在半路：继续往前找打断前最后说的话，留个记录，不叫醒管家
+                continue
+            break
+        if t != 'assistant':
+            continue                  # system、attachment 等夹在中间的不算
+        c = (d.get('message') or {}).get('content')
+        if isinstance(c, list):
+            for x in c:
+                if isinstance(x, dict) and x.get('type') == 'text' and x.get('text'):
+                    texts.append(x['text'])
+        if d.get('isApiErrorMessage') and kind == 'end':
+            kind = 'error'
+    return '\n'.join(reversed(texts)).strip(), kind
+
+
+def clean(md, limit=400):
+    t = re.sub(r'<!--.*?-->', '', md, flags=re.S)
+    t = re.sub(r'^\s*(?:[-*+]|\d+\.)\s+', '', t, flags=re.M)
+    t = re.sub(r'^\s{0,3}#+\s*', '', t, flags=re.M)
+    t = re.sub(r'`{1,3}', '', t)
+    t = re.sub(r'\*\*(?=\S)(.+?)(?<=\S)\*\*', r'\1', t)
+    t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t if len(t) <= limit else t[:limit - 1] + '…'
+
+
+def sweep():
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for name in os.listdir(EVENTS):
+        if not name.endswith('.json'):
+            continue
+        p = os.path.join(EVENTS, name)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def main():
+    try:
+        info = json.loads(sys.stdin.read() or '{}')
+    except ValueError:
+        return 0
+    cwd = info.get('cwd') or ''
+    if not cwd or os.path.realpath(cwd) == BUTLER:
+        return 0
+    path = info.get('transcript_path') or ''
+    if not (path and os.path.isfile(path)):
+        return 0
+    try:
+        # 钩子常常比最终回复落盘还早一点点启动（实测早 0.1 秒上下）：没读到文字就稍等再读，最多等 2.5 秒。
+        # 接口报错和被打断这两种没有“最终回复”的情况不等。
+        deadline = time.time() + 2.5
+        while True:
+            text, kind = last_reply(path)
+            if text or kind in ('error', 'interrupted') or time.time() >= deadline:
+                break
+            time.sleep(0.15)
+        if not text:
+            return 0                  # 这一轮只有工具调用或停在半路，没有给用户看的文字
+        os.makedirs(EVENTS, mode=0o700, exist_ok=True)
+        name = '%.3f-%s-%04d.json' % (time.time(), kind, random.randrange(10000))
+        event = {'ts': time.time(), 'kind': kind, 'cwd': cwd, 'project': os.path.basename(cwd.rstrip('/')) or cwd,
+                 'session_id': info.get('session_id') or '', 'summary': clean(text)}
+        tmp = os.path.join(EVENTS, '.' + name + '.tmp')
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+            json.dump(event, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(EVENTS, name))
+        if random.random() < 0.05:
+            sweep()
+    except Exception:
+        return 0                      # 钩子绝不给正在用的会话添乱
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
+# 自测示例：
+#   ZZ_EVENT_DIR=/tmp/zz-evtest zz-project-event <<< '{"cwd":"/tmp/x","session_id":"s1","transcript_path":"/tmp/t.jsonl"}'

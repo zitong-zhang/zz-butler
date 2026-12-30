@@ -1,0 +1,270 @@
+#!/usr/bin/python3
+# zz-feishu-reply —— Claude Code Stop hook：把「飞书轮」的回复发回飞书
+#
+# 触发：~/.zz/.claude/settings.json 的 Stop hook（每轮回复结束都会调用）
+# 条件：这一轮的用户消息以【飞书#<turn_id>】开头（zz-feishu-bridge 注入的）
+# 动作：从会话 jsonl 取这一轮最后的 assistant 文本 → lark-cli 发回飞书 →
+#       删除 ~/.zz/feishu/turns/<turn_id>.json（防重复发送）
+# 文件：回复里单独一行 [[飞书文件: /绝对路径]]，这一行不发给用户，文件作为附件发出
+# 失败：只记日志，不报错（Stop hook 报错会弹给正在用管家的人）
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".zz", "feishu")
+TURNS = os.path.join(BASE, "turns")
+LOG = os.path.join(BASE, "reply.log")
+ENV = dict(os.environ)
+ENV["LARK_CLI_NO_PROXY"] = "1"
+ENV["PATH"] = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+LARK = os.environ.get("ZZ_LARK_BIN") or shutil.which("lark-cli", path=ENV["PATH"]) or "/opt/homebrew/bin/lark-cli"
+MAX_CHARS = 3500
+TURN_RE = re.compile(r"^\s*【飞书(?:#([0-9a-f]{6,16}))?】\s*(.*)$", re.S)
+FILE_RE = re.compile(r"\[\[飞书文件:\s*(.+?)\]\]", re.S)
+
+
+def log(msg):
+    try:
+        os.makedirs(BASE, mode=0o700, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def epoch(ts):
+    try:
+        return time.mktime(time.strptime(ts[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def read_round(path):
+    """从会话记录里取 (最后一条用户文字, 这一轮最后的 assistant 文字)。
+    Stop hook 可能比最终回复落盘早一点，所以最多等 3 秒。"""
+    deadline = time.time() + 3
+    while True:
+        last_user_text, last_user_ep = "", 0.0
+        last_any_user_ep = 0.0
+        last_assistant, last_assistant_ep = "", 0.0
+        try:
+            fh = open(path, errors="ignore")
+        except OSError:
+            return "", ""
+        with fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                kind = d.get("type")
+                ep = epoch(d.get("timestamp") or "")
+                if kind == "user":
+                    last_any_user_ep = max(last_any_user_ep, ep)
+                    c = (d.get("message") or {}).get("content")
+                    text = ""
+                    if isinstance(c, str):
+                        text = c
+                    elif isinstance(c, list):
+                        text = "".join(b.get("text", "") for b in c
+                                       if isinstance(b, dict) and b.get("type") == "text")
+                    if text.strip():
+                        last_user_text, last_user_ep = text, ep
+                elif kind == "assistant":
+                    c = (d.get("message") or {}).get("content")
+                    text = ""
+                    if isinstance(c, list):
+                        text = "".join(b.get("text", "") for b in c
+                                       if isinstance(b, dict) and b.get("type") == "text")
+                    elif isinstance(c, str):
+                        text = c
+                    text = text.strip()
+                    if text and ep >= last_assistant_ep:
+                        last_assistant, last_assistant_ep = text, ep
+        if last_assistant and last_assistant_ep >= last_any_user_ep:
+            return last_user_text, last_assistant
+        if time.time() >= deadline:
+            return last_user_text, last_assistant
+        time.sleep(0.2)
+
+
+def split_text(text, limit=MAX_CHARS):
+    if len(text) <= limit:
+        return [text]
+    out, buf = [], ""
+    for para in text.split("\n"):
+        if len(buf) + len(para) + 1 > limit and buf:
+            out.append(buf)
+            buf = para
+        else:
+            buf = (buf + "\n" + para) if buf else para
+    if buf:
+        out.append(buf)
+    # 单行超长时硬切
+    final = []
+    for chunk in out:
+        while len(chunk) > limit:
+            final.append(chunk[:limit])
+            chunk = chunk[limit:]
+        if chunk:
+            final.append(chunk)
+    return final
+
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
+
+
+def send_video(chat_id, path):
+    name = os.path.basename(path)
+    ffmpeg = shutil.which("ffmpeg", path=ENV["PATH"]) or "/usr/local/bin/ffmpeg"
+    with tempfile.TemporaryDirectory(prefix="zz-fh-vid-") as td:
+        vid = os.path.join(td, name)
+        try:
+            os.link(path, vid)
+        except OSError:
+            shutil.copy2(path, vid)
+        cov = os.path.join(td, "cover.jpg")
+        for ss in ("00:00:01", "00:00:00"):
+            r = subprocess.run([ffmpeg, "-y", "-ss", ss, "-i", vid, "-frames:v", "1",
+                                "-update", "1", "-q:v", "2", cov],
+                               capture_output=True, text=True, timeout=20, env=ENV)
+            if r.returncode == 0 and os.path.isfile(cov) and os.path.getsize(cov) > 0:
+                break
+        if not os.path.isfile(cov) or os.path.getsize(cov) == 0:
+            return False, "无法提取视频封面图（ffmpeg 不可用或解码失败）"
+        r = subprocess.run([LARK, "im", "+messages-send", "--as", "bot", "--chat-id", chat_id,
+                            "--video", name, "--video-cover", "cover.jpg"],
+                           capture_output=True, text=True, timeout=180, env=ENV, cwd=td)
+        if r.returncode != 0:
+            return False, (r.stderr or r.stdout).strip()[:300]
+        return True, ""
+
+
+def send(chat_id, text, files):
+    ok = True
+    chunks = split_text(text) if text else []
+    for i, chunk in enumerate(chunks):
+        prefix = "" if len(chunks) == 1 else "(%d/%d) " % (i + 1, len(chunks))
+        body = prefix + chunk
+        r = subprocess.run([LARK, "im", "+messages-send", "--as", "bot", "--chat-id", chat_id,
+                            "--markdown", body], capture_output=True, text=True, timeout=25, env=ENV)
+        if r.returncode != 0:
+            r = subprocess.run([LARK, "im", "+messages-send", "--as", "bot", "--chat-id", chat_id,
+                                "--text", body], capture_output=True, text=True, timeout=25, env=ENV)
+        if r.returncode != 0:
+            ok = False
+            log("发送文字失败 chat=%s: %s" % (chat_id, (r.stderr or r.stdout).strip()[:300]))
+    for path in files:
+        path = path.strip()
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            log("跳过不存在的附件: %s" % path)
+            ok = False
+            continue
+        ext = os.path.splitext(path)[1].lower()
+        if ext in VIDEO_EXTS:
+            sent_ok, err = send_video(chat_id, path)
+            if not sent_ok:
+                ok = False
+                log("发送视频失败 %s: %s" % (path, err))
+            continue
+        d, name = os.path.dirname(path), os.path.basename(path)
+        r = subprocess.run([LARK, "im", "+messages-send", "--as", "bot", "--chat-id", chat_id,
+                            "--file", name], capture_output=True, text=True, timeout=90, env=ENV, cwd=d)
+        if r.returncode != 0:
+            ok = False
+            log("发送附件失败 %s: %s" % (path, (r.stderr or r.stdout).strip()[:300]))
+    return ok
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def pick_turn(user_text):
+    """找到这一轮对应的 turn 文件。新格式只有【飞书】，靠正文匹配；同文按最早未回的。
+    旧格式【飞书#id】仍兼容。返回 (turn dict, path) 或 None。"""
+    m = TURN_RE.search(user_text or "")
+    if not m:
+        return None
+    tid, body = m.group(1), m.group(2)
+    if tid:
+        path = os.path.join(TURNS, tid + ".json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f), path
+        except (OSError, ValueError):
+            return None
+    cands = []
+    for path in glob.glob(os.path.join(TURNS, "*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cands.append((json.load(f), path))
+        except (OSError, ValueError):
+            continue
+    cands.sort(key=lambda x: x[0].get("created_at", 0))
+    target = norm(body)
+    for turn, path in cands:
+        if norm(turn.get("body") or "") == target:
+            return turn, path
+    if cands:                       # 正文对不上（比如 zz-message 压过空白）：按最早未回的兜底
+        return cands[0]
+    return None
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        info = json.loads(raw or "{}")
+    except ValueError:
+        return 0
+    if os.path.realpath(info.get("cwd") or "") != os.path.realpath(os.path.join(HOME, ".zz")):
+        return 0
+    path = info.get("transcript_path") or ""
+    if not (path and os.path.isfile(path)):
+        sid = info.get("session_id") or ""
+        if not sid or "/" in sid:
+            return 0
+        found = glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid + ".jsonl"))
+        if not found:
+            return 0
+        path = found[0]
+    user_text, reply = read_round(path)
+    picked = pick_turn(user_text)
+    if not picked:
+        return 0
+    turn, turn_path = picked
+    turn_id = turn.get("turn_id") or os.path.basename(turn_path)[:-5]
+    chat_id = turn.get("chat_id") or ""
+    if not chat_id:
+        log("turn %s 没有 chat_id" % turn_id)
+        return 0
+    text = re.sub(r"<!--.*?-->", "", reply or "", flags=re.S)
+    files = FILE_RE.findall(text)
+    text = FILE_RE.sub("", text).strip()
+    if not text and not files:
+        text = "（已完成，这一轮没有文字回复）"
+    ok = send(chat_id, text, files)
+    if ok:
+        try:
+            os.remove(turn_path)
+        except OSError:
+            pass
+    else:
+        log("发送失败，保留 turn 文件等人工重试: %s" % turn_path)
+    log("回复 turn=%s chat=%s ok=%s chars=%d files=%d" % (turn_id, chat_id, ok, len(text), len(files)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # 不让 hook 报错弹给用户
+        log("异常: %r" % (e,))
+        sys.exit(0)

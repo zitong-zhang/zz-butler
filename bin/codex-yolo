@@ -1,0 +1,17 @@
+#!/bin/zsh
+# codex-yolo —— 以 YOLO 模式启动 Codex：跳过全部确认、不套沙箱（--dangerously-bypass-approvals-and-sandbox）。
+# 参数原样传给 codex，所以也可以 codex-yolo exec "任务"、codex-yolo --version。
+# 2026-12-14 用户要求在根目录 smart-zz 和课程建设目录各开一个 YOLO 模式的 Codex；当时机器上还没有这个命令，我建的。
+# 查找顺序：ChatGPT 应用里带的（Codex 已并入 ChatGPT）→ 旧 Codex 应用 → Codex 自己下载的 packages。
+set -u
+for c in \
+    /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex \
+    /Applications/Codex.app/Contents/Resources/codex-cli/bin/codex \
+    "$HOME"/.codex/packages/app-server-daemon/releases/*/bin/codex(N)
+do
+    if [[ -x $c ]]; then
+        exec "$c" --dangerously-bypass-approvals-and-sandbox "$@"
+    fi
+done
+print -u2 -r -- "codex-yolo：找不到 codex（ChatGPT 应用、旧 Codex 应用、~/.codex/packages 里都没有）。是不是应用被删了或者还没装？"
+exit 1

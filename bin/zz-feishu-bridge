@@ -1,0 +1,531 @@
+#!/usr/bin/python3
+# zz-feishu-bridge —— 飞书私聊 → zz 的入站桥（2026-12-12）
+#
+# 做什么：
+#   1. 用 lark-cli 订阅飞书 im.message.receive_v1（WebSocket 长连接，不需要公网回调）；
+#   2. 只接受绑定者本人的 p2p 消息（open_id 从 config.json 或 ZZ_FEISHU_ALLOWED_OPEN_ID 读取），按 message_id 去重；
+#   3. 文字/文件/图片合成一条，2.5 秒内的连发合批；文件/图片按单条 message_id 下载；
+#   4. 用 zz-message 把「【飞书#<turn_id>】...」送进 tmux 会话 zz；
+#   5. 写 turns/<turn_id>.json，Stop hook（zz-feishu-reply）据此把回复发回飞书。
+#
+# 开关：由 zz-feishu on|off|status 控制（launchd 常驻）。这个脚本自己不做开关。
+# 日志：~/.zz/feishu/bridge.log；状态：~/.zz/feishu/state.json。
+# 测试：ZZ_FEISHU_DRY=1 只打印合成后的消息，不调用 zz-message。
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.environ.get("ZZ_FEISHU_DIR") or os.path.join(HOME, ".zz", "feishu")
+FILES = os.path.join(BASE, "files")
+TURNS = os.path.join(BASE, "turns")
+STAGED = os.path.join(BASE, "staged.json")
+STAGED_TTL = 2 * 3600          # 先发文件、再发命令：文件最多暂存 2 小时
+LOG = os.path.join(BASE, "bridge.log")
+STATE = os.path.join(BASE, "state.json")
+CONFIG = os.path.join(BASE, "config.json")
+LOCK = os.path.join(BASE, "bridge.lock")
+LARK = os.environ.get("ZZ_LARK_BIN") or shutil.which("lark-cli") or "/opt/homebrew/bin/lark-cli"
+ZZ_MESSAGE = os.environ.get("ZZ_MESSAGE_BIN") or os.path.join(HOME, ".local", "bin", "zz-message")
+ALLOWED = os.environ.get("ZZ_FEISHU_ALLOWED_OPEN_ID", "").strip()
+BATCH_SECONDS = 2.5
+MAX_SEEN = 500
+
+ENV = dict(os.environ)
+ENV["LARK_CLI_NO_PROXY"] = "1"
+ENV["PATH"] = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+DRY = os.environ.get("ZZ_FEISHU_DRY") == "1"
+
+
+def ensure_dirs():
+    for d in (BASE, FILES, TURNS):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def log(msg):
+    ensure_dirs()
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2 * 1024 * 1024:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            s = json.load(f)
+            if isinstance(s, dict):
+                return s
+    except (OSError, ValueError):
+        pass
+    return {"chat_id": "", "seen": [], "last_event_at": 0, "initialized": False}
+
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            c = json.load(f)
+            return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    tmp = STATE + ".%d.tmp" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE)
+
+
+def atomic_write(path, text):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def sanitize(name):
+    name = re.sub(r"[\x00-\x1f/\\:]", "_", name or "").strip()
+    name = name.replace("..", "_")
+    if len(name) > 90:
+        stem, ext = os.path.splitext(name)
+        name = stem[:70] + ext[:20]
+    return name
+
+
+def run_lark(args, timeout=120, cwd=None):
+    r = subprocess.run([LARK] + args, capture_output=True, text=True, timeout=timeout, env=ENV, cwd=cwd)
+    if r.returncode != 0:
+        raise RuntimeError("lark-cli rc=%d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[:300]))
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return r.stdout
+    if isinstance(data, dict) and data.get("ok") is False:
+        raise RuntimeError("lark-cli: %s" % json.dumps(data.get("error", data), ensure_ascii=False)[:300])
+    return data
+
+
+def parse_content(kind, content):
+    """返回 (类型, 解析结果)。文字 -> (text, 字符串)；图片 -> (image, key)；
+    文件 -> (file, (key, name))；语音 -> (audio, key)；其他 -> (unknown, 原文)。"""
+    content = content or ""
+    if kind == "text":
+        return "text", content
+    if kind == "image":
+        m = re.search(r"\[Image:\s*(img_[^\]]+)\]", content) or re.search(r"<img[^>]*\bkey=\"([^\"]+)\"", content)
+        return ("image", m.group(1).strip()) if m else ("unknown", content)
+    if kind == "file":
+        key = re.search(r"<file[^>]*\bkey=\"([^\"]+)\"", content) or re.search(r'"file_key"\s*:\s*"([^"]+)"', content)
+        name = re.search(r"<file[^>]*\bname=\"([^\"]*)\"", content) or re.search(r'"file_name"\s*:\s*"([^"]*)"', content)
+        if key:
+            return "file", (key.group(1), name.group(1) if name else "")
+        return "unknown", content
+    if kind == "audio":
+        m = re.search(r"<audio[^>]*\bkey=\"([^\"]+)\"", content) or re.search(r"\[Audio:\s*([^\]]+)\]", content)
+        return ("audio", m.group(1)) if m else ("audio", None)
+    if kind == "post":
+        try:
+            d = json.loads(content)
+            texts = []
+            if isinstance(d, dict):
+                if d.get("title"):
+                    texts.append(str(d["title"]))
+                for line in d.get("content", []) or []:
+                    for el in line or []:
+                        if isinstance(el, dict) and el.get("text"):
+                            texts.append(str(el["text"]))
+            text = "\n".join(texts).strip()
+            return "text", text or "[富文本消息]"
+        except ValueError:
+            return "text", "[富文本消息]"
+    return "unknown", content
+
+
+class Bridge:
+    def __init__(self):
+        self.state = load_state()
+        self.config = load_config()
+        self.allowed = ALLOWED or str(self.config.get("allowed_open_id") or "").strip()
+        if not self.allowed:
+            raise SystemExit("安全拒绝：未配置 allowed_open_id（请在 ~/.zz/feishu/config.json 或环境变量 ZZ_FEISHU_ALLOWED_OPEN_ID 中设置绑定者 open_id）")
+        if not self.state.get("chat_id"):
+            self.state["chat_id"] = self.config.get("chat_id") or ""
+        self.seen = set(self.state.get("seen") or [])
+        self.lock = threading.RLock()
+        self.pending = []
+        self.timer = None
+        self.stop = threading.Event()
+        self.inject_lock = threading.Lock()   # 同一时间只送一条进管家，避免被并进同一轮
+        self.consumer = None
+        self.lockfile = None
+        self.last_cleanup = 0
+
+    # ---------- 运行 ----------
+
+    def acquire_lock(self):
+        ensure_dirs()
+        self.lockfile = open(LOCK, "w")
+        try:
+            fcntl.flock(self.lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("另一个 zz-feishu-bridge 已在运行，退出")
+            return False
+        self.lockfile.write(str(os.getpid()))
+        self.lockfile.flush()
+        return True
+
+    def run(self):
+        ensure_dirs()
+        if not self.acquire_lock():
+            return 0
+        log("启动 pid=%d" % os.getpid())
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
+        threading.Thread(target=self._safe_catchup, daemon=True).start()
+        backoff = 5
+        while not self.stop.is_set():
+            try:
+                self._consume_once()
+                backoff = 5
+            except Exception as e:
+                log("消费循环出错: %r" % (e,))
+            if self.stop.is_set():
+                break
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        log("退出 pid=%d" % os.getpid())
+        return 0
+
+    def _on_signal(self, signum, frame):
+        log("收到信号 %s，准备退出" % signum)
+        self.stop.set()
+        proc = self.consumer
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _consume_once(self):
+        cmd = [LARK, "event", "consume", "im.message.receive_v1", "--as", "bot", "--quiet"]
+        log("启动监听: %s" % " ".join(cmd))
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1, env=ENV)
+        self.consumer = proc
+        threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        for line in proc.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "im.message.receive_v1":
+                self.handle_event(ev, source="live")
+        rc = proc.wait()
+        log("监听退出 rc=%s" % rc)
+
+    def _drain_stderr(self, proc):
+        for line in proc.stderr:
+            line = line.strip()
+            if line and "proxy detected" not in line:
+                log("lark-cli stderr: %s" % line[:300])
+
+    # ---------- 入站 ----------
+
+    def handle_event(self, ev, source="live"):
+        self.cleanup()
+        if ev.get("chat_type") not in (None, "", "p2p"):
+            return
+        sender = ev.get("sender_id") or ""
+        if sender != self.allowed:
+            return
+        mid = ev.get("message_id") or ""
+        if not mid:
+            return
+        with self.lock:
+            if mid in self.seen:
+                return
+            self.seen.add(mid)
+            self.state["seen"] = list(self.seen)[-MAX_SEEN:]
+            self.state["chat_id"] = ev.get("chat_id") or self.state.get("chat_id", "")
+            self.state["last_event_at"] = time.time()
+            self.state["initialized"] = True
+            save_state(self.state)
+            self.pending.append({
+                "message_id": mid,
+                "message_type": ev.get("message_type") or "",
+                "content": ev.get("content") or "",
+                "chat_id": self.state["chat_id"],
+            })
+            if self.timer:
+                self.timer.cancel()
+            self.timer = threading.Timer(BATCH_SECONDS, self._flush)
+            self.timer.daemon = True
+            self.timer.start()
+        log("收到 [%s] %s: %s" % (ev.get("message_type"), mid, (ev.get("content") or "")[:150]))
+
+    def _flush(self):
+        with self.lock:
+            items, self.pending = self.pending, []
+            self.timer = None
+        if not items:
+            return
+        threading.Thread(target=self._process_batch, args=(items,), daemon=True).start()
+
+    def _process_batch(self, items):
+        parts, mids, media, failures = [], [], [], []
+        for it in items:
+            kind, parsed = parse_content(it["message_type"], it["content"])
+            mids.append(it["message_id"])
+            if kind == "text":
+                if parsed.strip():
+                    parts.append(parsed.strip())
+            elif kind in ("image", "file"):
+                path = self._download(it, kind, parsed)
+                if path:
+                    orig = parsed[1] if (kind == "file" and isinstance(parsed, tuple) and len(parsed) > 1) else ""
+                    media.append({
+                        "path": path,
+                        "kind": kind,
+                        "name": os.path.basename(path),
+                        "orig_name": orig or ("图片" if kind == "image" else os.path.basename(path)),
+                        "message_id": it["message_id"],
+                        "at": time.time(),
+                    })
+                else:
+                    failures.append("图片" if kind == "image" else "文件")
+            elif kind == "audio":
+                parts.append("（收到一条语音，暂不支持转写）")
+            else:
+                parts.append("（收到一条暂不支持的消息）")
+        chat_id = items[0]["chat_id"]
+
+        # 只有文件/图片、没有文字：直接暂存，等用户下一条命令；不回执，也不叫管家
+        if media and not parts:
+            self._stage(chat_id, media)
+            names = "、".join(m.get("orig_name") or m["name"] for m in media)
+            log("暂存 %d 个文件，等命令: %s" % (len(media), names))
+            return
+        if failures and not media and not parts:
+            self._send_text(chat_id, "文件下载失败，请重发一次。")
+            log("下载失败且没有文字，已通知用户")
+            return
+
+        # 有文字：这一批自己带了文件就只用这一批；否则把之前暂存的文件带上
+        all_media = media if media else self._staged(chat_id)
+        for m in all_media:
+            parts.append(("图片：" if m["kind"] == "image" else "文件：") + m["path"])
+        if failures:
+            parts.append("（%s下载失败，见桥日志）" % "、".join(failures))
+        body = " ".join(p for p in parts if p).strip()
+        if not body:
+            return
+        turn_id = secrets.token_hex(4)
+        turn = {
+            "turn_id": turn_id,
+            "chat_id": chat_id,
+            "sender_id": self.allowed,
+            "message_ids": mids,
+            "created_at": time.time(),
+            "body": body,
+            "preview": body[:160],
+        }
+        turn_path = os.path.join(TURNS, turn_id + ".json")
+        atomic_write(turn_path, json.dumps(turn, ensure_ascii=False))
+        msg = "【飞书】%s" % body
+        if DRY:
+            log("DRY 合成: %s" % msg[:400])
+            return
+        env2 = dict(ENV)
+        env2["ZZ_MESSAGE_REQUIRE_IDLE"] = "1"     # 管家在干活时等它空闲，别塞进去被并进当前轮
+        with self.inject_lock:
+            for attempt in (1, 2):
+                try:
+                    r = subprocess.run([ZZ_MESSAGE, msg, "--wait", "300"], capture_output=True, text=True,
+                                       timeout=330, env=env2)
+                except subprocess.TimeoutExpired:
+                    log("zz-message 超时 turn=%s" % turn_id)
+                    continue
+                if r.returncode == 0:
+                    log("已送进管家 turn=%s msgs=%s: %s" % (turn_id, ",".join(mids), body[:150]))
+                    if not media:                    # 用的是暂存文件（或本来就没有），用完清掉
+                        self._clear_staged(chat_id)
+                    return
+                log("zz-message 失败 attempt=%d rc=%d out=%s err=%s" %
+                    (attempt, r.returncode, (r.stdout or "").strip()[:200], (r.stderr or "").strip()[:200]))
+                time.sleep(5)
+        # 两次都没送进去：告诉用户，不留一个永远不会回复的 turn；暂存文件保留，方便重发命令
+        try:
+            self._send_text(chat_id, "消息没能送进管家（可能管家不在线），请稍后再发一次。")
+        except Exception as e:
+            log("发送失败通知出错: %r" % (e,))
+        try:
+            os.remove(turn_path)
+        except OSError:
+            pass
+
+    # ---------- 文件暂存：先发文件，再发命令 ----------
+
+    def _staged(self, chat_id):
+        try:
+            with open(STAGED, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(d, dict) or d.get("chat_id") != chat_id:
+            return []
+        now = time.time()
+        files = []
+        for item in d.get("files") or []:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path") or ""
+            if path and os.path.isfile(path) and now - float(item.get("at") or 0) <= STAGED_TTL:
+                files.append(item)
+        return files
+
+    def _save_staged(self, chat_id, files):
+        data = {"chat_id": chat_id, "files": files[-20:], "updated_at": time.time()}
+        tmp = STAGED + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, STAGED)
+
+    def _stage(self, chat_id, media):
+        self._save_staged(chat_id, self._staged(chat_id) + list(media))
+
+    def _clear_staged(self, chat_id):
+        self._save_staged(chat_id, [])
+
+    def _download(self, item, kind, parsed):
+        mid = item["message_id"]
+        day = time.strftime("%Y-%m-%d")
+        dest = os.path.join(FILES, day)
+        os.makedirs(dest, mode=0o700, exist_ok=True)
+        try:
+            if kind == "image":
+                out = mid[:20]
+                args = ["im", "+messages-resources-download", "--as", "bot", "--message-id", mid,
+                        "--file-key", parsed, "--type", "image", "--output", out, "--format", "json"]
+            else:
+                key, name = parsed
+                safe = sanitize(name) or ("file-" + mid[:20])
+                out = mid[:12] + "-" + safe
+                args = ["im", "+messages-resources-download", "--as", "bot", "--message-id", mid,
+                        "--file-key", key, "--type", "file", "--output", out, "--format", "json"]
+            data = run_lark(args, timeout=180, cwd=dest)
+            path = (data.get("data") or {}).get("saved_path") if isinstance(data, dict) else None
+            if not path or not os.path.isfile(path):
+                raise RuntimeError("下载没有返回可用路径: %r" % (data,))
+            log("下载 %s -> %s (%d bytes)" % (mid, path, os.path.getsize(path)))
+            return path
+        except Exception as e:
+            log("下载失败 mid=%s kind=%s: %r" % (mid, kind, e))
+            return None
+
+    def _send_text(self, chat_id, text):
+        args = ["im", "+messages-send", "--as", "bot", "--chat-id", chat_id, "--text", text]
+        run_lark(args, timeout=20)
+
+    # ---------- 补拉 ----------
+
+    def _safe_catchup(self):
+        try:
+            self.catchup()
+        except Exception as e:
+            log("补拉出错: %r" % (e,))
+
+    def catchup(self):
+        chat = self.state.get("chat_id")
+        if not chat:
+            return
+        data = run_lark(["im", "+chat-messages-list", "--chat-id", chat, "--as", "bot",
+                         "--page-size", "50", "--sort", "desc", "--format", "json"], timeout=30)
+        msgs = (data.get("data") or {}).get("messages") or []
+        msgs = list(reversed(msgs))
+        if not self.state.get("initialized"):
+            for m in msgs:
+                mid = m.get("message_id")
+                if mid:
+                    self.seen.add(mid)
+            with self.lock:
+                self.state["initialized"] = True
+                self.state["seen"] = list(self.seen)[-MAX_SEEN:]
+                save_state(self.state)
+            log("首次启动，基线跳过 %d 条历史消息" % len(msgs))
+            return
+        count = 0
+        for m in msgs:
+            mid = m.get("message_id")
+            if not mid or mid in self.seen:
+                continue
+            sender = (m.get("sender") or {}).get("id")
+            if sender != self.allowed:
+                with self.lock:
+                    self.seen.add(mid)
+                continue
+            self.handle_event({
+                "message_id": mid,
+                "message_type": m.get("msg_type") or "",
+                "content": m.get("content") or "",
+                "chat_id": chat,
+                "sender_id": sender,
+                "chat_type": "p2p",
+            }, source="catchup")
+            count += 1
+        if count:
+            log("补拉处理 %d 条" % count)
+
+    # ---------- 清理 ----------
+
+    def cleanup(self):
+        now = time.time()
+        if now - self.last_cleanup < 3600:
+            return
+        self.last_cleanup = now
+        for d, days in ((TURNS, 2), (FILES, 7)):
+            cutoff = now - days * 86400
+            try:
+                for name in os.listdir(d):
+                    p = os.path.join(d, name)
+                    try:
+                        if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                            os.remove(p)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+
+def main():
+    ensure_dirs()
+    return Bridge().run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,19 @@
+{
+  "category_order": [
+    "研究",
+    "开发",
+    "写作",
+    "行政",
+    "其他",
+    "❔ 未分类"
+  ],
+  "name_rules": {
+    "codex-": "开发",
+    "docs-": "写作"
+  },
+  "path_rules": {
+    "~/Projects/research": "研究",
+    "~/Projects/apps": "开发",
+    "~/Documents/writing": "写作"
+  }
+}

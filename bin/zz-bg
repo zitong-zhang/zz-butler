@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+# zz-bg —— 锁屏/后台项目启动与接管工具（基于独立 tmux 会话）
+#
+# 为什么要有它：
+#   cmux 底层是 Ghostty GUI 终端，macOS 锁屏后 GUI 窗口和 Metal 渲染被冻结，
+#   无法新建可用终端；而 Claude Code / Codex 本身是纯 CLI 程序，在 tmux 里锁屏照样秒启动、正常干活。
+#   锁屏开新项目时用 zz-bg start 在后台 tmux 启动；解锁后用 zz-bg open 接进 cmux 工作区，
+#   或在手机 Termius 里用 zz-bg attach 随时实时查看和交互。
+#
+# 子命令：
+#   zz-bg is-locked                                     检测当前是否锁屏（退出码 0=锁屏，1=未锁屏）
+#   zz-bg start <claude|codex> <目录> [--name 名] [--fast] [--no-fast] [--wait 秒] [--json] [-- 额外参数...]
+#   zz-bg list [--json] [--prune]                       列出后台 tmux 项目及状态
+#   zz-bg read <目标> [--lines N]                       查看后台项目最近屏幕输出
+#   zz-bg send <目标> <单行消息> [--wait 秒] [--check]  安全发送消息（检查输入框，禁止多行截断）
+#   zz-bg open <目标|--all> [--no-focus]                解锁后把后台 tmux 项目接进 cmux 工作区
+#   zz-bg attach <目标>                                 打印/执行手机端 tmux attach 命令
+#   zz-bg stop <目标>                                   停止后台 tmux 项目并清理记录（禁止停 zz 管家）
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, ".zz", "bg-projects")
+CMUX = os.environ.get("ZZ_CMUX_BIN") or shutil.which("cmux") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+TMUX = os.environ.get("ZZ_TMUX_BIN") or shutil.which("tmux") or ("/opt/homebrew/bin/tmux" if os.path.exists("/opt/homebrew/bin/tmux") else "/usr/local/bin/tmux")
+CLAUDE_BIN = shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
+CODEX_YOLO = os.environ.get("ZZ_CODEX_YOLO_BIN") or os.path.join(HOME, ".local", "bin", "codex-yolo")
+INPUT_STATE = os.path.join(HOME, ".local", "bin", "zz-input-state")
+CLAUDE_JSON = os.path.join(HOME, ".claude.json")
+
+
+def ensure_dirs():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+
+
+def is_screen_locked():
+    try:
+        import Quartz
+        d = Quartz.CGSessionCopyCurrentDictionary()
+        return bool(d and d.get("CGSSessionScreenIsLocked"))
+    except Exception:
+        return False
+
+
+def sanitize_session(name):
+    s = re.sub(r"[:.\s/\\]+", "-", (name or "").strip()).strip("-")
+    s = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "", s)
+    return (s[:32] or "proj")
+
+
+def _tmux_env():
+    env = dict(os.environ)
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    return env
+
+
+def session_target(session):
+    return "=" + session
+
+
+def pane_target(session):
+    return "=" + session + ":"
+
+
+def tmux_has(session):
+    if not session or session == "zz":
+        return session == "zz"
+    r = subprocess.run([TMUX, "has-session", "-t", session_target(session)],
+                       capture_output=True, text=True, env=_tmux_env())
+    return r.returncode == 0
+
+
+def tmux_capture(session, lines=60, escapes=False):
+    cmd = [TMUX, "capture-pane", "-p", "-t", pane_target(session)]
+    if lines and lines > 0:
+        cmd += ["-S", f"-{lines}"]
+    if escapes:
+        cmd.append("-e")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=_tmux_env())
+    return r.stdout if r.returncode == 0 else ""
+
+
+def tmux_alive_sessions():
+    r = subprocess.run([TMUX, "list-sessions", "-F", "#{session_name}"],
+                       capture_output=True, text=True, env=_tmux_env())
+    if r.returncode != 0:
+        return set()
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
+def trust_dir_for_claude(cwd):
+    path = os.path.realpath(cwd)
+    try:
+        with open(CLAUDE_JSON, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return
+    projs = d.setdefault("projects", {})
+    entry = projs.setdefault(path, {})
+    if entry.get("hasTrustDialogAccepted"):
+        return
+    entry["hasTrustDialogAccepted"] = True
+    tmp = CLAUDE_JSON + ".zzbg.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, CLAUDE_JSON)
+    except OSError:
+        pass
+
+
+def cmux_workspaces():
+    if not os.path.exists(CMUX):
+        return []
+    try:
+        r = subprocess.run([CMUX, "list-workspaces"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    out = []
+    for ln in r.stdout.splitlines():
+        m = re.match(r"^\s*\*?\s*(workspace:\d+)\s+(.+?)\s*(?:\[selected\])?\s*$", ln)
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def find_cmux_for_session(session, display_name):
+    """尽量识别该 tmux session 是否已在某个 cmux 工作区里 attach。"""
+    tag = f"{display_name} (bg)"
+    # 先按工作区名快速匹配
+    cands = []
+    for ref, title in cmux_workspaces():
+        if title == tag or title == f"bg-{session}":
+            return ref
+        if display_name and display_name in title:
+            cands.append(ref)
+    # 再对候选工作区查 pane_current_command 是否含 tmux 且屏幕含会话特征
+    for ref in cands:
+        try:
+            r = subprocess.run([CMUX, "read-screen", "--workspace", ref, "--lines", "30"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and ("tmux" in r.stdout or display_name in r.stdout):
+                scr = tmux_capture(session, lines=15)
+                if scr and any(ln.strip() and ln.strip() in r.stdout for ln in scr.splitlines()[-6:]):
+                    return ref
+        except Exception:
+            pass
+    return None
+
+
+def state_path(session):
+    return os.path.join(STATE_DIR, f"{session}.json")
+
+
+def load_records(prune=False):
+    ensure_dirs()
+    alive = tmux_alive_sessions()
+    recs = []
+    for fn in sorted(os.listdir(STATE_DIR)):
+        if not fn.endswith(".json"):
+            continue
+        p = os.path.join(STATE_DIR, fn)
+        try:
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        sess = rec.get("session") or fn[:-5]
+        rec["alive"] = sess in alive
+        rec["path"] = p
+        if not rec["alive"] and prune:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            continue
+        recs.append(rec)
+    return recs
+
+
+def resolve_target(query):
+    recs = load_records(prune=False)
+    alive_recs = [r for r in recs if r["alive"]]
+    if not query:
+        sys.exit("请指定后台项目名或 tmux 会话名（用 zz-bg list 查看）。")
+    # 精确匹配 session 或 name（优先活着的）
+    for pool in (alive_recs, recs):
+        for r in pool:
+            if query == r["session"] or query == r.get("name") or query == "bg-" + r.get("name", ""):
+                return r
+    # 唯一子串匹配
+    hits = [r for r in alive_recs if query in r["session"] or query in (r.get("name") or "")]
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        names = "、".join(f"{r['name']}({r['session']})" for r in hits)
+        sys.exit(f"匹配到多个后台项目：{names}，请写得更具体。")
+    # 兜底：如果直接是存在的 tmux 会话（非 zz），允许临时只读/接回
+    if query != "zz" and tmux_has(query):
+        return {"session": query, "name": query.removeprefix("bg-"), "kind": "unknown", "cwd": HOME, "alive": True, "path": None}
+    sys.exit(f"找不到后台项目：{query}（用 zz-bg list 查看）。")
+
+
+def _visible_marks(text):
+    """把 ANSI 暗淡/深灰占位提示标为不可见，保留正常亮度文字（同 zz-input-state 思路）。"""
+    chars, marks, dim, grey = [], [], False, False
+    for code, chunk in re.findall(r"\x1b\[([0-9;:]*)m|([^\x1b]+)", text):
+        if code:
+            parts = code.split(";")
+            if parts == ["0"] or "22" in parts:
+                dim, grey = False, False
+            elif "2" in parts:
+                dim = True
+            elif parts[0] in ("38", "39") or (len(parts) == 1 and parts[0].isdigit()):
+                spec = parts[1:] if parts[0] == "38" else parts
+                if parts[0] == "39":
+                    grey = False
+                elif spec and spec[0] == "5":
+                    n = spec[1] if len(spec) > 1 else ""
+                    grey = n.isdigit() and 240 <= int(n) <= 251
+                else:
+                    grey = spec == ["90"]
+        else:
+            chars.append(chunk)
+            marks.extend([not (dim or grey)] * len(chunk))
+    return "".join(chars), marks
+
+
+def check_codex_input_state(session):
+    pane = tmux_capture(session, lines=0, escapes=True)
+    if not pane:
+        return "nosession", "会话画面读不到"
+    lines = pane.splitlines()
+    tail_plain = "\n".join(re.sub(r"\x1b\[[0-9;:]*m", "", l) for l in lines[-15:])
+    busy = ("esc to interrupt" in tail_plain) or bool(re.search(r"•\s*(Working|Starting MCP)", tail_plain))
+    idx = next((i for i in range(len(lines) - 1, -1, -1) if "›" in lines[i]), None)
+    if idx is None:
+        return "noinput", "画面上找不到 Codex 输入框"
+    plain, marks = _visible_marks(lines[idx])
+    pos = plain.rfind("›")
+    typed = "".join(c for c, ok in zip(plain[pos + 1:], marks[pos + 1:]) if ok).strip()
+    # 若存在多行输入（直到状态栏行之前）
+    for l in lines[idx + 1:]:
+        p2, m2 = _visible_marks(l)
+        s2 = p2.strip()
+        if not s2 or s2.startswith(("GPT-", "Claude", "o3", "o4", "← for agents", "model:")):
+            break
+        extra = "".join(c for c, ok in zip(p2, m2) if ok).strip()
+        if extra:
+            typed = (typed + " " + extra).strip()
+    if typed:
+        return "typing", "输入框里：" + typed[:40]
+    if busy:
+        return "busy", "Codex 正在干活，输入框为空"
+    return "ready", ""
+
+
+def check_input_state(session, kind="claude"):
+    if kind == "codex":
+        return check_codex_input_state(session)
+    env = dict(os.environ)
+    env["ZZ_INPUT_STATE_SESSION"] = session
+    try:
+        r = subprocess.run([INPUT_STATE], capture_output=True, text=True, timeout=10, env=env)
+        out = (r.stdout or "").strip()
+    except Exception as e:
+        return "unknown", str(e)
+    parts = out.split(None, 1)
+    return (parts[0] if parts else "unknown"), (parts[1] if len(parts) > 1 else "")
+
+
+def wait_tui_ready(session, kind, timeout=35):
+    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    trusted_clicked = False
+    while time.monotonic() < deadline:
+        if not tmux_has(session):
+            return False, "tmux 会话意外退出"
+        scr = tmux_capture(session, lines=0)
+        tail = "\n".join(l for l in scr.splitlines() if l.strip())
+        if kind == "claude":
+            if "Try the new fullscreen renderer" in tail:
+                subprocess.run([TMUX, "send-keys", "-t", pane_target(session), "Escape"], capture_output=True, env=_tmux_env())
+                time.sleep(1.5)
+                continue
+            if not trusted_clicked and ("trust this folder" in tail.lower() or "Yes, I trust" in tail):
+                subprocess.run([TMUX, "send-keys", "-t", pane_target(session), "Enter"], capture_output=True, env=_tmux_env())
+                trusted_clicked = True
+                time.sleep(2.0)
+                continue
+            if "bypass permissions on" in tail and ("❯" in tail or "Context:" in tail):
+                time.sleep(0.8)
+                return True, "ready"
+            if "❯" in tail and time.monotonic() - start >= 5:
+                return True, "ready"
+        elif kind == "codex":
+            if "Ask Codex" in tail and ("Context" in tail or "Persistent" in tail or "GPT-" in tail or time.monotonic() - start >= 4):
+                time.sleep(0.8)
+                return True, "ready"
+            if not trusted_clicked and ("Do you trust" in tail or "Trust and continue" in tail):
+                subprocess.run([TMUX, "send-keys", "-t", pane_target(session), "Enter"], capture_output=True, env=_tmux_env())
+                trusted_clicked = True
+                time.sleep(2.0)
+                continue
+        time.sleep(0.8)
+    scr = tmux_capture(session, lines=0)
+    nonempty = [l for l in scr.splitlines() if l.strip()]
+    return False, "等待界面就绪超时，最后画面：\n" + "\n".join(nonempty[-6:])
+
+
+def shell_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def cmd_is_locked(_args):
+    locked = is_screen_locked()
+    print("locked" if locked else "unlocked")
+    return 0 if locked else 1
+
+
+def cmd_start(args):
+    cwd = os.path.realpath(os.path.expanduser(args.dir))
+    if not os.path.isdir(cwd):
+        sys.exit(f"目录不存在：{cwd}")
+    ensure_dirs()
+    base_name = args.name or os.path.basename(cwd)
+    base_sess = "bg-" + sanitize_session(base_name)
+    alive = tmux_alive_sessions()
+    sess = base_sess
+    idx = 2
+    while sess in alive or sess == "zz":
+        sess = f"{base_sess}-{idx}"
+        idx += 1
+
+    extra = list(args.extra or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    if args.kind == "claude":
+        trust_dir_for_claude(cwd)
+        cmd_parts = [CLAUDE_BIN, "--dangerously-skip-permissions", *extra]
+        launch_cmd = " ".join(shell_quote(x) for x in cmd_parts)
+    elif args.kind == "codex":
+        cmd_parts = [CODEX_YOLO]
+        codex_model = os.environ.get("ZZ_CODEX_MODEL", "").strip()
+        if codex_model:
+            cmd_parts += ["-m", codex_model]
+        codex_effort = os.environ.get("ZZ_CODEX_EFFORT", "").strip()
+        if codex_effort:
+            cmd_parts += ["-c", f"model_reasoning_effort={codex_effort}"]
+        if args.fast:
+            cmd_parts += ["-c", "service_tier=fast"]
+        elif args.no_fast:
+            cmd_parts += ["-c", "service_tier=default"]
+        cmd_parts += extra
+        launch_cmd = " ".join(shell_quote(x) for x in cmd_parts)
+    else:
+        sys.exit("类型只能是 claude 或 codex")
+
+    # 宽敞的虚拟终端尺寸（160x48），防止 80 列窄屏导致折行错位；确保 PATH 完整
+    env_prefix = f"export PATH={shell_quote(HOME + '/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin')}:\"$PATH\"; "
+    full_cmd = env_prefix + "exec " + launch_cmd
+    r = subprocess.run(
+        [TMUX, "new-session", "-d", "-s", sess, "-c", cwd, "-x", "160", "-y", "48", full_cmd],
+        capture_output=True, text=True, env=_tmux_env()
+    )
+    if r.returncode != 0:
+        sys.exit(f"启动 tmux 会话失败：{r.stderr.strip() or r.stdout.strip()}")
+
+    # 保持窗口尺寸不被其它客户端强制缩窄（当用户用手机小屏 attach 时也尽量稳，解绑后恢复）
+    subprocess.run([TMUX, "set-option", "-t", session_target(sess), "history-limit", "10000"],
+                   capture_output=True, env=_tmux_env())
+
+    ready, detail = wait_tui_ready(sess, args.kind, timeout=args.wait)
+    rec = {
+        "session": sess,
+        "name": base_name,
+        "kind": args.kind,
+        "cwd": cwd,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "attached_at": None,
+        "ready": ready,
+    }
+    with open(state_path(sess), "w", encoding="utf-8") as f:
+        json.dump(rec, f, ensure_ascii=False, indent=2)
+
+    if args.json:
+        print(json.dumps(rec, ensure_ascii=False))
+    else:
+        print(f"已在后台 tmux 启动 {args.kind}：{base_name}")
+        print(f"  session : {sess}")
+        print(f"  dir     : {cwd}")
+        print(f"  status  : {'就绪' if ready else '已启动但未确认就绪（' + detail.splitlines()[0] + '）'}")
+        print(f"  下一步  : zz-bg send {base_name} '<单行消息>' | zz-bg read {base_name} | 解锁后 zz-bg open {base_name}")
+    return 0 if ready else 2
+
+
+def cmd_list(args):
+    recs = load_records(prune=args.prune)
+    items = []
+    for r in recs:
+        if not r["alive"]:
+            r["state"] = "stopped"
+            r["cmux"] = None
+        else:
+            st, _ = check_input_state(r["session"], r.get("kind") or "claude")
+            r["state"] = st
+            r["cmux"] = find_cmux_for_session(r["session"], r.get("name") or "")
+        items.append(r)
+    if args.json:
+        clean = [{k: v for k, v in r.items() if k != "path"} for r in items]
+        print(json.dumps(clean, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print("当前没有后台 tmux 项目。")
+        return 0
+    print("%-18s %-7s %-10s %-10s %-20s %s" % ("名字", "类型", "状态", "cmux", "tmux会话", "目录"))
+    for r in items:
+        cm = r["cmux"] or "未接入"
+        print("%-18s %-7s %-10s %-10s %-20s %s" % (
+            r.get("name", "")[:16], r.get("kind", "?"), r["state"], cm, r["session"], r.get("cwd", "")
+        ))
+    return 0
+
+
+def cmd_read(args):
+    rec = resolve_target(args.target)
+    if not rec["alive"]:
+        sys.exit(f"后台项目 {rec['name']}（{rec['session']}）已经停止。")
+    out = tmux_capture(rec["session"], lines=args.lines)
+    print(out.rstrip())
+    return 0
+
+
+def cmd_send(args):
+    rec = resolve_target(args.target)
+    if not rec["alive"]:
+        sys.exit(f"后台项目 {rec['name']}（{rec['session']}）已经停止。")
+    sess = rec["session"]
+    if args.check:
+        st, detail = check_input_state(sess, rec.get("kind") or "claude")
+        print(f"{rec['name']} ({sess}): {st} {detail}".strip())
+        return 0
+    msg = args.message or ""
+    if "\n" in msg or "\r" in msg:
+        sys.exit("错误：为避免终端换行截断，zz-bg send 禁止发送多行文本。请把长任务写入文件后发单行路径。")
+    if not msg.strip():
+        sys.exit("消息为空。")
+    deadline = time.monotonic() + args.wait
+    while True:
+        st, detail = check_input_state(sess, rec.get("kind") or "claude")
+        if st in ("ready", "busy"):
+            break
+        if time.monotonic() >= deadline:
+            sys.exit(f"没发：等了 {args.wait} 秒，{rec['name']}（{sess}）一直是 {st}（{detail}），可能有人正在输入或弹窗。")
+        time.sleep(1.0)
+    # 对 tmux 使用 -l 字面量发送，再发回车
+    r1 = subprocess.run([TMUX, "send-keys", "-t", pane_target(sess), "-l", "--", msg],
+                        capture_output=True, text=True, timeout=10, env=_tmux_env())
+    if r1.returncode != 0:
+        sys.exit(f"发送失败：{r1.stderr.strip()}")
+    time.sleep(0.25)
+    r2 = subprocess.run([TMUX, "send-keys", "-t", pane_target(sess), "Enter"],
+                        capture_output=True, text=True, timeout=10, env=_tmux_env())
+    if r2.returncode != 0:
+        sys.exit(f"发送回车失败：{r2.stderr.strip()}")
+    print(f"已发给后台项目 {rec['name']}（{sess}，发前状态：{st}）。")
+    return 0
+
+
+def open_one(rec, focus=True):
+    sess = rec["session"]
+    name = rec.get("name") or sess
+    cwd = rec.get("cwd") or HOME
+    if not tmux_has(sess):
+        return False, f"{name}（{sess}）已不在运行"
+    if is_screen_locked():
+        return False, "电脑仍在锁屏，无法创建 cmux 窗口；解锁后再试，或先用 zz-bg read/send 交互"
+    existing = find_cmux_for_session(sess, name)
+    if existing:
+        if focus:
+            subprocess.run([CMUX, "select-workspace", "--workspace", existing], capture_output=True)
+        return True, f"{name} 已在 cmux 的 {existing} 中，已定位"
+    title = f"{name} (bg)"
+    attach_cmd = f"{TMUX} -u attach-session -t {shell_quote(session_target(sess))}"
+    r = subprocess.run(
+        [CMUX, "new-workspace", "--name", title, "--cwd", cwd,
+         "--command", attach_cmd, "--focus", "true" if focus else "false"],
+        capture_output=True, text=True, timeout=15, env=_tmux_env()
+    )
+    if r.returncode != 0:
+        return False, f"接入 cmux 失败：{r.stderr.strip() or r.stdout.strip()}"
+    rec["attached_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if rec.get("path") and os.path.exists(rec["path"]):
+        to_save = {k: v for k, v in rec.items() if k not in ("alive", "path", "state", "cmux")}
+        with open(rec["path"], "w", encoding="utf-8") as f:
+            json.dump(to_save, f, ensure_ascii=False, indent=2)
+    return True, f"已把后台项目 {name}（{sess}）接入 cmux：{r.stdout.strip()}"
+
+
+def cmd_open(args):
+    if is_screen_locked():
+        sys.exit("电脑目前处于锁屏状态，解锁后才能把后台项目接进 cmux。")
+    if args.target == "--all":
+        recs = [r for r in load_records(prune=False) if r["alive"]]
+        if not recs:
+            print("没有正在运行的后台项目需要接入。")
+            return 0
+        rc = 0
+        for r in recs:
+            ok, msg = open_one(r, focus=args.focus)
+            print(("✓ " if ok else "✗ ") + msg)
+            if not ok:
+                rc = 1
+        return rc
+    rec = resolve_target(args.target)
+    ok, msg = open_one(rec, focus=args.focus)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_attach(args):
+    rec = resolve_target(args.target)
+    if not rec["alive"]:
+        sys.exit(f"后台项目 {rec['name']}（{rec['session']}）已经停止。")
+    sess = rec["session"]
+    if not sys.stdout.isatty():
+        print(f"在终端（或手机 Termius）执行：\n  {TMUX} -u attach-session -t '={sess}'")
+        return 0
+    os.execv(TMUX, [TMUX, "-u", "attach-session", "-t", "=" + sess])
+
+
+def cmd_stop(args):
+    if args.target == "zz":
+        sys.exit("拒绝停止管家主会话 zz！")
+    rec = resolve_target(args.target)
+    sess = rec["session"]
+    if sess == "zz":
+        sys.exit("拒绝停止管家主会话 zz！")
+    if tmux_has(sess):
+        subprocess.run([TMUX, "kill-session", "-t", session_target(sess)],
+                       capture_output=True, env=_tmux_env())
+    if rec.get("path") and os.path.exists(rec["path"]):
+        try:
+            os.remove(rec["path"])
+        except OSError:
+            pass
+    print(f"已停止后台项目 {rec['name']}（{sess}）并清理记录。")
+    return 0
+
+
+def split_dash_dash(argv):
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1:]
+    return argv, []
+
+
+def main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    raw, passthrough = split_dash_dash(raw)
+
+    ap = argparse.ArgumentParser(prog="zz-bg", description="锁屏/后台 tmux 项目启动与 cmux 接管工具")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("is-locked", help="检测是否锁屏（0=锁屏，1=未锁屏）")
+    p.set_defaults(func=cmd_is_locked)
+
+    p = sub.add_parser("start", help="在独立 tmux 会话中启动 Claude Code 或 Codex")
+    p.add_argument("kind", choices=["claude", "codex"])
+    p.add_argument("dir", help="项目目录")
+    p.add_argument("--name", help="项目显示名（默认取目录名）")
+    p.add_argument("--fast", action="store_true", help="Codex 强制 service_tier=fast")
+    p.add_argument("--no-fast", action="store_true", help="Codex 关闭 fast")
+    p.add_argument("--wait", type=int, default=35, help="等待 TUI 就绪的秒数")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_start, extra=passthrough)
+
+    p = sub.add_parser("list", aliases=["ls"], help="列出后台 tmux 项目")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--prune", action="store_true", help="顺便清理已退出的记录")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("read", help="查看后台项目最近屏幕输出")
+    p.add_argument("target")
+    p.add_argument("--lines", type=int, default=35)
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("send", help="安全向后台项目发送单行消息")
+    p.add_argument("target")
+    p.add_argument("message", nargs="?")
+    p.add_argument("--wait", type=int, default=120)
+    p.add_argument("--check", action="store_true")
+    p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser("open", help="解锁后把后台项目接进 cmux 工作区")
+    p.add_argument("target", help="项目名、tmux 会话名或 --all")
+    p.add_argument("--no-focus", dest="focus", action="store_false", default=True)
+    p.set_defaults(func=cmd_open)
+
+    p = sub.add_parser("attach", help="手机或终端直接 tmux attach 到后台项目")
+    p.add_argument("target")
+    p.set_defaults(func=cmd_attach)
+
+    p = sub.add_parser("stop", help="停止后台 tmux 项目并清理记录")
+    p.add_argument("target")
+    p.set_defaults(func=cmd_stop)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

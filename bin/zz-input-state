@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+# zz-input-state —— 看一眼管家（tmux 会话 zz）的输入框：里面有没有用户正在打的字。
+# 给 zz-voice、各设备的桥、要给管家发消息的项目用。判断方法只有一种是对的：读带颜色码的画面，
+# 把暗灰色的字（Claude Code 自动生成的“建议你说的下一句”）去掉，剩下的才是用户真正打上去的。
+#
+# 为什么要有它：管家的输入框空闲时常常有一行灰色的自动建议提示。
+# 只读纯文本的话，它和用户打到一半的字看起来一模一样，外部脚本很容易误判：
+# 以为用户有一行字没发，不敢把消息发给管家，又让用户先去清空输入框。
+#
+# 用法：zz-input-state
+# 输出（一行一个状态，后面可以跟说明）：
+#   nosession  管家的会话不在
+#   noinput    画面上找不到输入框（比如在问用户问题、弹了确认框）
+#   busy       管家正在干活，输入框是空的
+#   typing     输入框里有正常亮度的字（多半是用户正在打）——先不要发
+#   ready      管家空闲，输入框是空的（灰色的建议不算字）
+# 想在脚本里判断：state=$(zz-input-state | awk '{print $1}')
+#
+# 测试：ZZ_INPUT_STATE_SESSION=别的会话名 zz-input-state
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+TMUX = os.environ.get("ZZ_TMUX_BIN") or shutil.which("tmux") or "/opt/homebrew/bin/tmux" if os.path.exists("/opt/homebrew/bin/tmux") else "/usr/local/bin/tmux"
+SESSION = os.environ.get("ZZ_INPUT_STATE_SESSION", "zz")
+BUSY_MARK = "esc to interrupt"
+
+
+def capture(extra):
+    p = subprocess.run([TMUX, "capture-pane", "-p", "-e", "-t", SESSION, *extra],
+                       capture_output=True, timeout=10)
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def visible_marks(text):
+    """返回 (去掉颜色码的文字, 每个字是否正常亮度可见的标记)。暗灰色的字（暗淡、256 色深灰、90 号灰）标记为不可见"""
+    chars, marks, dim, grey = [], [], False, False
+    for code, chunk in re.findall(r"\x1b\[([0-9;:]*)m|([^\x1b]+)", text):
+        if code:
+            parts = code.split(";")
+            if parts == ["0"] or "22" in parts:        # 整体重置 / 取消暗淡
+                dim, grey = False, False
+            elif "2" in parts:                         # 暗淡（tmux 把暗淡的文字这样输出）
+                dim = True
+            elif parts[0] in ("38", "39") or (len(parts) == 1 and parts[0].isdigit()):
+                # 前景色：39 = 恢复默认色；90、38;5;240–251 = 灰色
+                spec = parts[1:] if parts[0] == "38" else parts
+                if parts[0] == "39":
+                    grey = False
+                elif spec and spec[0] == "5":
+                    n = spec[1] if len(spec) > 1 else ""
+                    grey = n.isdigit() and 240 <= int(n) <= 251
+                else:
+                    grey = spec == ["90"]
+        else:
+            chars.append(chunk)
+            marks.extend([not (dim or grey)] * len(chunk))
+    return "".join(chars), marks
+
+
+def visible(text, start=0):
+    """去掉暗灰色的字，返回从第 start 个字起的可见文字"""
+    chars, marks = visible_marks(text)
+    return "".join(c for c, ok in zip(chars, marks) if ok) if start == 0 else "".join(
+        c for c, ok in list(zip(chars, marks))[start:] if ok)
+
+
+def main():
+    pane = capture([])
+    if pane is None:
+        print("nosession 管家的会话不在")
+        return 3
+    lines = pane.splitlines()
+    idx = next((i for i in range(len(lines) - 1, -1, -1) if "❯" in lines[i]), None)
+    nonempty = [l for l in lines if l.strip()]
+    if idx is None or not nonempty:
+        print("noinput 画面上找不到输入框")
+        return 2
+    # 输入框可以有好几行：❯ 那一行，加上它下面、分隔线上面的非空行
+    # 提示符 ❯ 自己是灰色的，所以要在“去掉颜色码”之后的文字里找它的位置，再按位置取后面的字
+    typed = visible(lines[idx], visible_marks(lines[idx])[0].rfind("❯") + 1).strip()
+    for l in lines[idx + 1:]:
+        if re.fullmatch(r"[\s─━═\-]*", visible_marks(l)[0]):        # 输入框下面的分隔线（有没有颜色码都算）
+            break
+        typed = (typed + " " + visible(l).strip()).strip()
+    if typed:
+        print("typing 输入框里有字：%s" % typed[:60])
+        return 1
+    busy = BUSY_MARK in nonempty[-1]
+    print("busy 管家正在干活，输入框是空的" if busy else "ready 管家空闲，输入框是空的")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
